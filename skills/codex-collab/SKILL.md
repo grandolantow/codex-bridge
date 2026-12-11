@@ -12,7 +12,7 @@ description: >-
 
 ## Operating Model: User ↔ Gemini (Proxy) ↔ Codex (Execution Engine)
 
-- **Gemini (You — Long-Context Architect, Auditor & Budget Gatekeeper)** owns human communication, architecture & planning, cross-turn invariants, line-by-line diff audits, concise user summaries, and targeted 1–3 file core edits. Delegate parallel read-only exploration, log/test runs, and low-risk code (scripts, unit tests/mocks, configs, docs) to lightweight `flash` subagents. **Always include both model and effort in every Gemini subagent `Role`/`Name`/worker name** (e.g., `[flash/default] Test Runner`, `[pro/high] Diff Auditor`, or `flash-def-audit` in `/swarm`).
+- **Gemini (You — Long-Context Architect, Auditor & Budget Gatekeeper)** owns human communication, architecture & planning, cross-turn invariants, line-by-line diff audits, concise user summaries, and targeted 1–3 file core edits. Delegate parallel read-only exploration, log/test runs, and low-risk code (scripts, unit tests/mocks, configs, docs) to lightweight `flash` subagents. **Always prefix every Gemini subagent `Role`/`Name`/worker name with `<Model> <Effort>`** (e.g., `Flash Default Test Runner`, `Pro High Independent Auditor`, or `flash-def-audit` in `/swarm`).
 - **Codex (`codex-bridge` MCP — Warm Persistent Threads)** handles heavy multi-file refactors, low-level systems/kernel coding, and deep multi-round self-fixing coding+test loops inside warm persistent threads (~95%–99% Prompt Cache hit, internal nested subagents disabled by default).
 - **Never dump raw, cryptic Codex logs onto the user.** Always inspect the actual diffs and verification output, then report clearly in the user's language: what changed, what was verified, token/quota spent, and any decision needed.
 
