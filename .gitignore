@@ -1,0 +1,17 @@
+# Local runtime state & personal overrides (never commit!)
+.codex_bridge_ledger.jsonl
+codex_bridge.config.json
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

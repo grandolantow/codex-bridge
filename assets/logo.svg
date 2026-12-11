@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Codex Bridge Logo">
+  <defs>
+    <linearGradient id="cb-bg" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="cb-gemini" x1="26" y1="34" x2="62" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="cb-codex" x1="66" y1="34" x2="102" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="cb-bridge" x1="42" y1="64" x2="86" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="50%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded tile with ~10% outer margin -->
+  <rect x="13" y="13" width="102" height="102" rx="24" fill="url(#cb-bg)" stroke="#334155" stroke-width="2.5"/>
+
+  <!-- Top & bottom bridge arcs -->
+  <path d="M44 48 C54 34, 74 34, 84 48" fill="none" stroke="url(#cb-bridge)" stroke-width="5" stroke-linecap="round"/>
+  <path d="M44 80 C54 94, 74 94, 84 80" fill="none" stroke="url(#cb-bridge)" stroke-width="5" stroke-linecap="round" opacity="0.85"/>
+
+  <!-- Center shield/guardrail node -->
+  <path d="M64 49 L75 54 V64 C75 71.5 70.2 77.2 64 79.5 C57.8 77.2 53 71.5 53 64 V54 Z" fill="#0F172A" stroke="#F8FAFC" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M59.5 64 L62.8 67.3 L69 60.5" fill="none" stroke="#34D399" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Left Gemini spark node -->
+  <path d="M36 48 L39.5 60.5 L52 64 L39.5 67.5 L36 80 L32.5 67.5 L20 64 L32.5 60.5 Z" fill="url(#cb-gemini)"/>
+
+  <!-- Right Codex terminal/chevron node -->
+  <rect x="79" y="51" width="26" height="26" rx="7" fill="url(#cb-codex)"/>
+  <path d="M87 59.5 L92.5 64 L87 68.5 M94.5 68.5 H99.5" fill="none" stroke="#0F172A" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

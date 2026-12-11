@@ -1,0 +1,45 @@
+{
+  "_comment": "Copy to codex_bridge.config.json (or run `python scripts/setup.py`) to customize. Empty model strings inherit your ~/.codex/config.toml default.",
+  "roles": {
+    "code": {
+      "model": "",
+      "effort": "medium",
+      "sandbox": "workspace-write"
+    },
+    "review": {
+      "model": "",
+      "effort": "high",
+      "sandbox": "read-only"
+    },
+    "brainstorm": {
+      "model": "",
+      "effort": "high",
+      "sandbox": "read-only"
+    }
+  },
+  "limits": {
+    "max_weekly_quota_pct": 80.0,
+    "max_weekly_delta_24h_pct": 20.0,
+    "max_turn_blended_tokens": 500000,
+    "max_tool_calls_by_role": {
+      "code": 300,
+      "review": 200,
+      "brainstorm": 200
+    },
+    "max_model_steps_by_role": {
+      "code": 200,
+      "review": 120,
+      "brainstorm": 120
+    },
+    "max_xhigh_24h": 3,
+    "review_auto_xhigh": true
+  },
+  "auto_compact": {
+    "enabled": true,
+    "idle_minutes": 40.0,
+    "max_idle_minutes": 52.0,
+    "min_context_tokens": 200000,
+    "poll_seconds": 60.0
+  },
+  "disable_multi_agent": true
+}

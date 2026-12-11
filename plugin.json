@@ -1,0 +1,21 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex Bridge",
+  "version": "0.2.0",
+  "description": "Budget-guarded local MCP bridge connecting Gemini / Antigravity to OpenAI Codex app-server: warm persistent threads, 24h +20% weekly quota guard, zero silent credit drain, mid-turn interrupt, and pre-expiration warm auto-compact.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "grandolantow",
+    "url": "https://github.com/grandolantow"
+  },
+  "homepage": "https://github.com/grandolantow/codex-bridge",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/grandolantow/codex-bridge"
+  },
+  "suggestedPrompts": [
+    "Check my Codex quota and active bridge config with codex_status",
+    "Help me customize codex-bridge models and quota guardrails",
+    "Use Codex to implement this module while you plan and audit the diff"
+  ]
+}

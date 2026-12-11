@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12", "3.13"]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Validate JSON manifests
+        run: |
+          python -c "import json, pathlib; [json.loads(pathlib.Path(p).read_text(encoding='utf-8')) for p in ('plugin.json', 'gemini-extension.json', 'mcp_config.json', 'config.example.json')]"
+
+      - name: Run offline unit tests
+        run: python tests/test_codex_bridge.py -v
+
+      - name: Smoke-test setup wizard (non-interactive workspace install)
+        run: python scripts/setup.py --yes --target antigravity-workspace --workspace "${{ runner.temp }}/smoke-ws"
