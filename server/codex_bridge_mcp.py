@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -116,6 +117,13 @@ ROLE_PRESETS: Dict[str, Dict[str, str]] = {
 
 DEFAULT_REVIEW_AUTO_XHIGH = True
 DEFAULT_DISABLE_MULTI_AGENT = True
+DEFAULT_FLEET_MONITOR: Dict[str, Any] = {
+    "enabled": False,
+    "type": "npu-top",
+    "url": "http://127.0.0.1:8788",
+    "timeout_seconds": 1.5,
+    "min_idle_highlight": 8,
+}
 
 TOOL_ITEM_TYPES = frozenset(
     {
@@ -184,6 +192,7 @@ def load_bridge_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
         "review_auto_xhigh": DEFAULT_REVIEW_AUTO_XHIGH,
         "disable_multi_agent": DEFAULT_DISABLE_MULTI_AGENT,
         "developer_instructions": DEFAULT_CODEX_DEVELOPER_INSTRUCTIONS,
+        "fleet_monitor": dict(DEFAULT_FLEET_MONITOR),
         "auto_compact": {
             "enabled": DEFAULT_AUTO_COMPACT_ENABLED,
             "idle_minutes": DEFAULT_AUTO_COMPACT_IDLE_MINUTES,
@@ -241,6 +250,18 @@ def load_bridge_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
                     cfg["disable_multi_agent"] = bool(raw["disable_multi_agent"])
                 if isinstance(raw.get("developer_instructions"), str):
                     cfg["developer_instructions"] = raw["developer_instructions"]
+                if isinstance(raw.get("fleet_monitor"), dict):
+                    fm = raw["fleet_monitor"]
+                    if "enabled" in fm:
+                        cfg["fleet_monitor"]["enabled"] = bool(fm["enabled"])
+                    if fm.get("type"):
+                        cfg["fleet_monitor"]["type"] = str(fm["type"]).strip().lower()
+                    if fm.get("url") is not None:
+                        cfg["fleet_monitor"]["url"] = str(fm["url"]).strip()
+                    if "timeout_seconds" in fm:
+                        cfg["fleet_monitor"]["timeout_seconds"] = float(fm["timeout_seconds"])
+                    if "min_idle_highlight" in fm:
+                        cfg["fleet_monitor"]["min_idle_highlight"] = int(fm["min_idle_highlight"])
         except Exception as exc:
             log_err(f"Warning: failed to parse config {resolved_cfg}: {exc}")
 
@@ -270,6 +291,18 @@ def load_bridge_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
         )
     if os.environ.get("CODEX_BRIDGE_DEVELOPER_INSTRUCTIONS") is not None:
         cfg["developer_instructions"] = os.environ["CODEX_BRIDGE_DEVELOPER_INSTRUCTIONS"]
+
+    fleet_url_env = os.environ.get("CODEX_BRIDGE_FLEET_URL") or os.environ.get("CODEX_BRIDGE_NPU_TOP_URL")
+    if fleet_url_env:
+        cfg["fleet_monitor"]["url"] = fleet_url_env.strip()
+        if os.environ.get("CODEX_BRIDGE_FLEET_ENABLED") is None:
+            cfg["fleet_monitor"]["enabled"] = True
+    if os.environ.get("CODEX_BRIDGE_FLEET_ENABLED") is not None:
+        cfg["fleet_monitor"]["enabled"] = _parse_bool_env(
+            os.environ.get("CODEX_BRIDGE_FLEET_ENABLED"), bool(cfg["fleet_monitor"]["enabled"])
+        )
+    if os.environ.get("CODEX_BRIDGE_FLEET_TYPE"):
+        cfg["fleet_monitor"]["type"] = os.environ["CODEX_BRIDGE_FLEET_TYPE"].strip().lower()
 
     return cfg
 
@@ -306,6 +339,82 @@ def sandbox_mode_to_policy(sandbox_mode: str, cwd: str) -> Dict[str, Any]:
     if sandbox_mode == "danger-full-access":
         return {"type": "dangerFullAccess"}
     raise ValueError(f"Unsupported sandbox mode: {sandbox_mode}")
+
+
+def fetch_fleet_monitor_summary(fleet_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Reads compact cached cluster availability from a local HTTP monitor (0 LLM tokens).
+
+    Always bypasses HTTP_PROXY/HTTPS_PROXY for loopback/local HTTP cache queries.
+    Supports:
+    - type="npu-top": queries `<url>/api/agent/servers` (compatible with MindIE npu-top or GPU/NPU servers).
+    - type="json": queries `<url>` directly and returns the parsed JSON payload.
+    """
+    mtype = str(fleet_cfg.get("type") or "npu-top").strip().lower()
+    url = str(fleet_cfg.get("url") or "").strip().rstrip("/")
+    timeout = float(fleet_cfg.get("timeout_seconds") or 1.5)
+    min_idle_hi = int(fleet_cfg.get("min_idle_highlight") or 8)
+
+    if not url:
+        return {"status": "unconfigured", "type": mtype, "url": ""}
+
+    target_url = f"{url}/api/agent/servers" if mtype == "npu-top" else url
+    try:
+        req = urllib.request.Request(target_url, method="GET")
+        # Bypass system/env HTTP_PROXY for local loopback cache services
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return {
+            "status": "offline",
+            "type": mtype,
+            "url": url,
+            "error": str(exc),
+            "hint": "Start your local npu-top service or run: python scripts/fleet_monitor_server.py --bind 127.0.0.1 --port 8788",
+        }
+
+    if mtype != "npu-top":
+        return {
+            "status": "online",
+            "type": mtype,
+            "url": url,
+            "data": data,
+        }
+
+    servers = data.get("servers") if isinstance(data, dict) else []
+    if not isinstance(servers, list):
+        servers = []
+    hosts: Dict[str, str] = {}
+    free_nodes: List[str] = []
+    for s in servers:
+        if not isinstance(s, dict):
+            continue
+        name = str(s.get("name") or s.get("host") or "unknown")
+        host = str(s.get("host") or "")
+        st = str(s.get("status") or "unknown")
+        total = s.get("npu_count")
+        busy = s.get("busy_npu_count")
+        if total is None:
+            total = s.get("gpu_count") if s.get("gpu_count") is not None else s.get("device_count")
+        if busy is None:
+            busy = s.get("busy_gpu_count") if s.get("busy_gpu_count") is not None else s.get("busy_device_count")
+        if st == "online" and isinstance(total, int) and isinstance(busy, int):
+            idle = max(0, total - busy)
+            hosts[name] = f"{idle}/{total} free ({host})" if host else f"{idle}/{total} free"
+            if idle >= min_idle_hi:
+                free_nodes.append(name)
+        else:
+            hosts[name] = f"{st} ({host})" if host else st
+
+    obs = data.get("observation") if isinstance(data, dict) else {}
+    return {
+        "status": "online",
+        "type": mtype,
+        "url": url,
+        "age_seconds": obs.get("age_seconds") if isinstance(obs, dict) else None,
+        "free_nodes": free_nodes,
+        "hosts": hosts,
+    }
 
 
 def resolve_codex_base_cmd() -> List[str]:
@@ -920,7 +1029,17 @@ class CodexBridge:
         self.default_max_xhigh_24h: int = int(self.config["max_xhigh_24h"])
         self.review_auto_xhigh: bool = bool(self.config["review_auto_xhigh"])
         self.disable_multi_agent: bool = bool(self.config["disable_multi_agent"])
-        self.developer_instructions: str = str(self.config["developer_instructions"])
+        self.fleet_monitor: Dict[str, Any] = dict(self.config["fleet_monitor"])
+        base_instr = str(self.config["developer_instructions"] or "").strip()
+        if self.fleet_monitor.get("enabled") and self.fleet_monitor.get("url"):
+            fleet_note = (
+                f"\n4. To check cluster accelerator availability, query the local cached fleet monitor "
+                f"(type={self.fleet_monitor.get('type', 'npu-top')}, url={self.fleet_monitor['url']} or via `codex_status`) "
+                "instead of running raw `npu-smi` / `nvidia-smi` ASCII dumps repeatedly over SSH."
+            )
+            self.developer_instructions = (base_instr + fleet_note).strip()
+        else:
+            self.developer_instructions = base_instr
 
         self.ledger = UsageLedger(ledger_path or resolve_default_ledger_path())
         self._job = WinJobObject()
@@ -1942,7 +2061,7 @@ class CodexBridge:
                     }
                 )
             compact_hist = list(self._auto_compact_history)
-        return {
+        status_out: Dict[str, Any] = {
             "status": "ok",
             "live_quota": quota,
             "summary_24h": summary,
@@ -1969,12 +2088,20 @@ class CodexBridge:
                     "min_context_tokens": self.auto_compact_min_context_tokens,
                     "poll_seconds": self.auto_compact_poll_seconds,
                 },
+                "fleet_monitor": {
+                    "enabled": bool(self.fleet_monitor.get("enabled", False)),
+                    "type": self.fleet_monitor.get("type"),
+                    "url": self.fleet_monitor.get("url") if self.fleet_monitor.get("enabled") else None,
+                },
                 "service_tier": "default",
             },
             "active_threads": threads_out,
             "reusable_threads": self.ledger.reusable_threads(in_progress_ids=in_prog_ids),
             "auto_compact_history": compact_hist,
         }
+        if self.fleet_monitor.get("enabled"):
+            status_out["fleet_monitor"] = fetch_fleet_monitor_summary(self.fleet_monitor)
+        return status_out
 
     def tool_start(self, args: Dict[str, Any]) -> Dict[str, Any]:
         role = str(args.get("role") or "code")

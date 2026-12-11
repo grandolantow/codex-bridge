@@ -877,6 +877,128 @@ class McpStdioAndSetupTests(unittest.TestCase):
         self.assertEqual(seen, [120.0, 180.0, 240.0, 300.0, 300.0])
         self.assertEqual(turn.snapshot()["next_adaptive_wait_seconds"], 300.0)
 
+    def test_18_optional_fleet_monitor_proxy_bypass_and_builtin_server(self) -> None:
+        """Verifies opt-in fleet_monitor, HTTP_PROXY loopback bypass, built-in npu-top server, and one-click setup."""
+        import importlib.util
+        import threading
+
+        spec = importlib.util.spec_from_file_location(
+            "fleet_monitor_server", PLUGIN_DIR / "scripts" / "fleet_monitor_server.py"
+        )
+        assert spec is not None and spec.loader is not None
+        fms = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fms)
+
+        # 1. Verify parsers for both Ascend npu-smi and NVIDIA nvidia-smi
+        sample_npu = (
+            "| 0     910B2 | OK | 0.0 | 0   | 0 / 0   | 1024 / 65536 |\n"
+            "| 1     910B2 | OK | 0.0 | 0   | 0 / 0   | 32768 / 65536 |\n"
+            "| Process id  | Process name | Memory |\n"
+            "| 1234        | python       | 32768 / 65536 |\n"
+        )
+        self.assertEqual(fms.parse_npu_smi_info(sample_npu, busy_mem_mb=2048), (2, 1))
+        self.assertEqual(fms.parse_nvidia_smi_csv("500\n12000\n0\n24000\n", busy_mem_mb=2048), (4, 2))
+
+        # 2. Spin up built-in npu-top-compatible HTTP server on an ephemeral loopback port
+        cache = fms.FleetCache([])
+        with cache._lock:
+            cache._servers = [
+                {"name": "node-a", "host": "10.0.0.1", "status": "online", "npu_count": 8, "busy_npu_count": 0},
+                {"name": "node-b", "host": "10.0.0.2", "status": "online", "npu_count": 8, "busy_npu_count": 6},
+            ]
+            cache._updated_at = time.time()
+        srv = fms.build_http_server("127.0.0.1", 0, cache)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        prev_proxy = os.environ.get("HTTP_PROXY")
+        prev_fleet = os.environ.get("CODEX_BRIDGE_FLEET_URL")
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:19999"
+        try:
+            url = f"http://127.0.0.1:{port}"
+            # 3. Verify ProxyHandler({}) bypasses broken HTTP_PROXY on loopback
+            res_online = cbm.fetch_fleet_monitor_summary({"enabled": True, "type": "npu-top", "url": url})
+            self.assertEqual(res_online["status"], "online")
+            self.assertEqual(res_online["free_nodes"], ["node-a"])
+            self.assertIn("8/8 free", res_online["hosts"]["node-a"])
+            self.assertIn("2/8 free", res_online["hosts"]["node-b"])
+
+            # 4. Verify offline fallback never crashes
+            res_off = cbm.fetch_fleet_monitor_summary({"enabled": True, "type": "npu-top", "url": "http://127.0.0.1:18789", "timeout_seconds": 0.3})
+            self.assertEqual(res_off["status"], "offline")
+            self.assertIn("fleet_monitor_server.py", res_off["hint"])
+
+            # 5. Verify CODEX_BRIDGE_FLEET_URL auto-enables fleet_monitor & appends Codex instruction
+            os.environ["CODEX_BRIDGE_FLEET_URL"] = url
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_script = td_path / "mock_app_server.py"
+                fake_script.write_text(MOCK_APP_SERVER_CODE, encoding="utf-8")
+                prev_cmd = os.environ.get("CODEX_BRIDGE_CMD_JSON")
+                prev_state = os.environ.get("MOCK_STATE_JSON")
+                os.environ["CODEX_BRIDGE_CMD_JSON"] = json.dumps([sys.executable, "-u", str(fake_script)])
+                os.environ["MOCK_STATE_JSON"] = json.dumps({"scenario": "normal", "weekly_pct": 5, "credits": 1000.0})
+                try:
+                    bridge = cbm.CodexBridge(ledger_path=td_path / "ledger.jsonl")
+                    try:
+                        self.assertIn("cached fleet monitor", bridge.developer_instructions)
+                        st = bridge.tool_status()
+                        self.assertEqual(st["fleet_monitor"]["status"], "online")
+                        self.assertEqual(st["fleet_monitor"]["free_nodes"], ["node-a"])
+                    finally:
+                        bridge.shutdown()
+                finally:
+                    if prev_cmd is None:
+                        os.environ.pop("CODEX_BRIDGE_CMD_JSON", None)
+                    else:
+                        os.environ["CODEX_BRIDGE_CMD_JSON"] = prev_cmd
+                    if prev_state is None:
+                        os.environ.pop("MOCK_STATE_JSON", None)
+                    else:
+                        os.environ["MOCK_STATE_JSON"] = prev_state
+
+                # 6. Verify one-click setup.py --yes --enable-fleet-monitor generates config + launcher + hosts template
+                ws = td_path / "ws_fleet"
+                ws.mkdir()
+                r_setup = subprocess.run(
+                    [
+                        sys.executable,
+                        str(PLUGIN_DIR / "scripts" / "setup.py"),
+                        "--yes",
+                        "--target",
+                        "antigravity-workspace",
+                        "--workspace",
+                        str(ws),
+                        "--enable-fleet-monitor",
+                        "--fleet-url",
+                        url,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=20,
+                )
+                self.assertEqual(r_setup.returncode, 0, r_setup.stderr)
+                inst = ws / ".agents" / "plugins" / "codex-bridge"
+                cfg = json.loads((inst / "codex_bridge.config.json").read_text(encoding="utf-8"))
+                self.assertTrue(cfg["fleet_monitor"]["enabled"])
+                self.assertEqual(cfg["fleet_monitor"]["url"], url)
+                self.assertTrue((inst / "fleet_hosts.json").is_file())
+                launcher_name = "start_fleet_monitor.cmd" if sys.platform == "win32" else "start_fleet_monitor.sh"
+                self.assertTrue((inst / launcher_name).is_file())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            if prev_proxy is None:
+                os.environ.pop("HTTP_PROXY", None)
+            else:
+                os.environ["HTTP_PROXY"] = prev_proxy
+            if prev_fleet is None:
+                os.environ.pop("CODEX_BRIDGE_FLEET_URL", None)
+            else:
+                os.environ["CODEX_BRIDGE_FLEET_URL"] = prev_fleet
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

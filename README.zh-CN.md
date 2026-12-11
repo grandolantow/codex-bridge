@@ -30,6 +30,7 @@
 - **过期前自动热压缩看门狗（0 LLM 调度开销）**：纯本地 Python 定时器，当单线程上下文 `>= 200K` 且闲置达到 `40–52 分钟` 时自动在 KV 仍热时触发 `thread/compact/start`，超过热窗则自动跳过避免冷压缩。
 - **动态退避等待 `codex_wait`**：省略 `wait_seconds` 时按 `120s → 180s → 240s → 300s` 自动拉长窗口，任务结束/需确认/触发护栏时毫秒级即时唤醒，杜绝短轮询撑爆主会话。
 - **双向交互与只读分叉审查**：支持执行中插话纠偏（`codex_steer`）、转达审批/提问（`codex_respond`）以及从编码线程分叉出严格只读审查线程（`codex_fork_review`）。
+- **可选 0-Token 本地集群监控（兼容 `npu-top` / 内置 GPU·NPU 缓存服务）**：默认关闭零干扰；开启 `fleet_monitor` 后自动对接本机 `npu-top` 或内置零依赖 [`scripts/fleet_monitor_server.py`](scripts/fleet_monitor_server.py)（`http://127.0.0.1:8788/api/agent/servers`，自动绕过企业 `HTTP_PROXY`），让 Gemini 与 Codex 0 Token 查卡，彻底杜绝 SSH 反复 `npu-smi`/`nvidia-smi` 轮询烧上下文。
 - **零第三方依赖、全平台支持**：仅使用 Python 3.10+ 标准库，原生支持 **Windows**（内置 Win32 Job Object `KILL_ON_JOB_CLOSE` 防孤儿进程 + `unelevated` 沙箱 + npm shim 自动解析）、**macOS** 和 **Linux**。
 
 ---
@@ -87,10 +88,13 @@ chmod +x install.sh
 ./install.sh
 ```
 
-静默安装（直接采用全部推荐配置）：
+静默 / Agent 一键安装（直接采用全部推荐配置）：
 ```bash
 python3 scripts/setup.py --yes --target antigravity-global
 # 可选目标：antigravity-global / antigravity-workspace / gemini-cli / in-place
+
+# Agent 一键安装并同时启用本地集群监控（自动探测已有 npu-top，无则自动配置内置零依赖 fleet_monitor_server.py 并生成启动脚本）：
+python3 scripts/setup.py --yes --target antigravity-global --enable-fleet-monitor --fleet-url http://127.0.0.1:8788
 ```
 
 ### 手动安装方式
@@ -153,6 +157,20 @@ git clone https://github.com/grandolantow/codex-bridge.git ~/.gemini/config/plug
 | `limits.review_auto_xhigh` | `true` | `CODEX_BRIDGE_REVIEW_AUTO_XHIGH` | 允许审查/攻坚角色在难题卡住时升级 `xhigh` |
 | `disable_multi_agent` | `true` | `CODEX_BRIDGE_DISABLE_MULTI_AGENT` | 禁用 Codex 内部嵌套子代理，杜绝隐形暴耗 |
 | `auto_compact.enabled` | `true`（`40–52m`, `>=200K`） | `CODEX_BRIDGE_AUTO_COMPACT` | 过期前热自动压缩看门狗 |
+| `fleet_monitor.enabled` / `url` | `false` / `http://127.0.0.1:8788` | `CODEX_BRIDGE_FLEET_URL` / `_ENABLED` | 可选 0-Token 本地 `npu-top` / GPU 集群缓存监控（`GET /api/agent/servers`） |
+
+#### 可选增强：Agent 一键部署 0-Token 本地集群监控（`npu-top` / 内置 NPU·GPU 缓存服务）
+
+如果你在远程昇腾 NPU 或 NVIDIA GPU 集群上开发，开启 `fleet_monitor` 可彻底省掉主会话与 Codex 反复 SSH `npu-smi` / `nvidia-smi` 的 Token 开销：
+
+1. 一键安装并生成启动器与接口配置：
+   ```bash
+   python3 scripts/setup.py --yes --target antigravity-global --enable-fleet-monitor
+   ```
+   - 若本机已安装 `npu-top`（例如 MindIE 环境），向导会自动生成指向 `npu-top serve` 的启动脚本；
+   - 若未安装，向导会自动启用仓库内置的零依赖 [`scripts/fleet_monitor_server.py`](scripts/fleet_monitor_server.py)（协议与 `npu-top` 的 `/api/agent/servers` 完全兼容，支持昇腾 NPU 和 NVIDIA GPU，按 [`fleet_hosts.example.json`](fleet_hosts.example.json) 编辑 `fleet_hosts.json` 即可），并生成 `start_fleet_monitor.cmd` / `start_fleet_monitor.sh`。
+2. 启动常驻监控脚本（`start_fleet_monitor.cmd` 或 `./start_fleet_monitor.sh`）。
+3. 之后 `codex_status` 会自动附带 `fleet_monitor` 摘要（自带本地回环免代理，0 Token），且 Codex 线程会自动注入“优先查本地缓存监控、禁止 SSH 轮询”指令。
 
 任何时候都可以重新运行 `python3 scripts/setup.py` 修改配置，或直接在聊天里对 Gemini 说“帮我调整一下 codex-bridge 的模型和额度配置”。
 

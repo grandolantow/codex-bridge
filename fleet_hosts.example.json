@@ -1,0 +1,22 @@
+{
+  "_comment": "Copy to fleet_hosts.json and edit with your SSH hosts. Supports Ascend NPU (accelerator='npu') and NVIDIA GPU (accelerator='gpu').",
+  "poll_interval_seconds": 30,
+  "ssh_timeout_seconds": 8,
+  "busy_memory_threshold_mb": 2048,
+  "hosts": [
+    {
+      "name": "npu-node-1",
+      "host": "10.0.0.11",
+      "user": "root",
+      "port": 22,
+      "accelerator": "npu"
+    },
+    {
+      "name": "gpu-node-1",
+      "host": "10.0.0.21",
+      "user": "ubuntu",
+      "port": 22,
+      "accelerator": "gpu"
+    }
+  ]
+}

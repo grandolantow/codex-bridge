@@ -29,6 +29,7 @@ PLUGIN_COPY_ITEMS = [
     "plugin.json",
     "gemini-extension.json",
     "config.example.json",
+    "fleet_hosts.example.json",
     "LICENSE",
     "README.md",
     "README.zh-CN.md",
@@ -60,6 +61,11 @@ RECOMMENDED_CONFIG: Dict[str, Any] = {
         "max_idle_minutes": 52.0,
         "min_context_tokens": 200000,
         "poll_seconds": 60.0,
+    },
+    "fleet_monitor": {
+        "enabled": False,
+        "type": "npu-top",
+        "url": "http://127.0.0.1:8788",
     },
     "disable_multi_agent": True,
 }
@@ -164,6 +170,9 @@ def _print_summary(cfg: Dict[str, Any], python_cmd: str, codex_home: str, codex_
         f"  Warm auto-compact      : enabled={ac['enabled']} "
         f"(idle {ac['idle_minutes']}-{ac['max_idle_minutes']}m, ctx >= {ac['min_context_tokens']:,})"
     )
+    fm = cfg.get("fleet_monitor") or {}
+    fm_desc = f"enabled (type={fm.get('type')}, url={fm.get('url')})" if fm.get("enabled") else "disabled (opt-in)"
+    print(f"  Fleet monitor (0-tok)  : {fm_desc}")
     print("======================================================================\n")
 
 
@@ -245,6 +254,18 @@ def _interactive_configure(
             "Minimum context tokens to auto-compact", int(ac["min_context_tokens"])
         )
 
+    print("\n--- Step 5: Optional Local Fleet Monitor (e.g. npu-top / GPU cache) ---")
+    fm = cfg.setdefault("fleet_monitor", {"enabled": False, "type": "npu-top", "url": "http://127.0.0.1:8788"})
+    fm["enabled"] = _prompt_bool(
+        "Enable local cached fleet monitor (0-token cluster availability in codex_status)?",
+        bool(fm.get("enabled", False)),
+    )
+    if fm["enabled"]:
+        fm_type = _prompt("Monitor type (npu-top / json)", str(fm.get("type") or "npu-top")).lower()
+        if fm_type in ("npu-top", "json"):
+            fm["type"] = fm_type
+        fm["url"] = _prompt("Local monitor base URL", str(fm.get("url") or "http://127.0.0.1:8788"))
+
     _print_summary(cfg, python_cmd, codex_home, codex_cmd)
     return cfg, python_cmd, codex_home, codex_cmd
 
@@ -295,12 +316,96 @@ def _build_mcp_server_entry(
     }
 
 
+def _detect_local_npu_top(python_cmd: str) -> Optional[List[str]]:
+    """Checks whether `npu_top` Python package is already importable in the current environment."""
+    try:
+        res = subprocess.run(
+            [python_cmd, "-c", "import npu_top"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            return [python_cmd, "-m", "npu_top", "serve"]
+    except Exception:
+        pass
+    exe = shutil.which("npu-top")
+    if exe:
+        return [exe, "serve"]
+    return None
+
+
+def _write_fleet_monitor_launcher(
+    target_dir: Path,
+    python_cmd: str,
+    fleet_cfg: Dict[str, Any],
+    hosts_file: Optional[Path] = None,
+) -> Optional[Path]:
+    """Generates a ready-to-run local fleet monitor launcher (prefers installed `npu-top`, falls back to built-in server)."""
+    if not fleet_cfg.get("enabled"):
+        return None
+    url = str(fleet_cfg.get("url") or "http://127.0.0.1:8788").strip()
+    bind = "127.0.0.1"
+    port = 8788
+    try:
+        without_scheme = url.split("://", 1)[-1].split("/", 1)[0]
+        if ":" in without_scheme:
+            b, p = without_scheme.rsplit(":", 1)
+            bind = b or bind
+            port = int(p)
+    except Exception:
+        pass
+
+    dest_hosts = target_dir / "fleet_hosts.json"
+    if hosts_file is not None and hosts_file.is_file():
+        if hosts_file.resolve() != dest_hosts.resolve():
+            shutil.copy2(hosts_file, dest_hosts)
+    elif not dest_hosts.exists():
+        example = target_dir / "fleet_hosts.example.json"
+        if example.is_file():
+            shutil.copy2(example, dest_hosts)
+
+    npu_top_cmd = _detect_local_npu_top(python_cmd)
+    builtin_server = (target_dir / "scripts" / "fleet_monitor_server.py").resolve()
+
+    if sys.platform == "win32":
+        launcher = target_dir / "start_fleet_monitor.cmd"
+        if npu_top_cmd:
+            cmdline = " ".join(f'"{c}"' if " " in c else c for c in npu_top_cmd)
+            body = f'@echo off\r\n{cmdline} --bind {bind} --port {port}\r\n'
+        else:
+            body = (
+                "@echo off\r\n"
+                f'"{python_cmd}" -u "{builtin_server}" --hosts "{dest_hosts.resolve()}" --bind {bind} --port {port}\r\n'
+            )
+        launcher.write_text(body, encoding="utf-8")
+    else:
+        launcher = target_dir / "start_fleet_monitor.sh"
+        if npu_top_cmd:
+            cmdline = " ".join(f'"{c}"' if " " in c else c for c in npu_top_cmd)
+            body = f"#!/usr/bin/env bash\nset -euo pipefail\nexec {cmdline} --bind {bind} --port {port}\n"
+        else:
+            body = (
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                f'exec "{python_cmd}" -u "{builtin_server}" --hosts "{dest_hosts.resolve()}" --bind {bind} --port {port}\n'
+            )
+        launcher.write_text(body, encoding="utf-8")
+        try:
+            launcher.chmod(0o755)
+        except Exception:
+            pass
+    mode_label = "external npu-top" if npu_top_cmd else "built-in fleet_monitor_server.py"
+    print(f"  [OK] Generated fleet monitor launcher ({mode_label}): {launcher}")
+    return launcher
+
+
 def _write_plugin_configs(
     plugin_dir: Path,
     cfg: Dict[str, Any],
     python_cmd: str,
     codex_home: str,
     codex_cmd: Optional[List[str]],
+    hosts_file: Optional[Path] = None,
 ) -> None:
     cfg_path = plugin_dir / "codex_bridge.config.json"
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -320,6 +425,7 @@ def _write_plugin_configs(
     mcp_path.write_text(json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"  [OK] Wrote {cfg_path}")
     print(f"  [OK] Wrote {mcp_path}")
+    _write_fleet_monitor_launcher(plugin_dir, python_cmd, cfg.get("fleet_monitor") or {}, hosts_file=hosts_file)
 
 
 def _install_gemini_cli_settings(
@@ -329,6 +435,7 @@ def _install_gemini_cli_settings(
     python_cmd: str,
     codex_home: str,
     codex_cmd: Optional[List[str]],
+    hosts_file: Optional[Path] = None,
 ) -> None:
     cfg_path = server_dir / "codex_bridge.config.json"
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -358,6 +465,7 @@ def _install_gemini_cli_settings(
     settings_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"  [OK] Wrote {cfg_path}")
     print(f"  [OK] Updated Gemini CLI MCP config in {settings_path}")
+    _write_fleet_monitor_launcher(server_dir, python_cmd, cfg.get("fleet_monitor") or {}, hosts_file=hosts_file)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -372,6 +480,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--workspace",
         default=None,
         help="Target workspace path when --target=antigravity-workspace.",
+    )
+    parser.add_argument(
+        "--enable-fleet-monitor",
+        action="store_true",
+        help="Enable local cached fleet_monitor (npu-top compatible) and generate launcher.",
+    )
+    parser.add_argument(
+        "--fleet-type",
+        choices=["npu-top", "json"],
+        default="npu-top",
+        help="Fleet monitor API type (default: npu-top).",
+    )
+    parser.add_argument(
+        "--fleet-url",
+        default="http://127.0.0.1:8788",
+        help="Local fleet monitor base URL (default: http://127.0.0.1:8788).",
+    )
+    parser.add_argument(
+        "--fleet-hosts-file",
+        default=None,
+        help="Optional path to fleet_hosts.json (or machines.json) for built-in fleet monitor.",
     )
     parser.add_argument(
         "--yes",
@@ -416,6 +545,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             target = mapping.get(choice, "antigravity-global")
 
     cfg = json.loads(json.dumps(RECOMMENDED_CONFIG))
+    if args.enable_fleet_monitor:
+        cfg["fleet_monitor"] = {
+            "enabled": True,
+            "type": args.fleet_type,
+            "url": args.fleet_url,
+        }
+    hosts_file = Path(args.fleet_hosts_file).expanduser() if args.fleet_hosts_file else None
+
     if not args.yes:
         cfg, python_cmd, codex_home, codex_cmd = _interactive_configure(
             cfg, python_cmd, codex_home, codex_cmd
@@ -427,7 +564,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         dst = Path.home() / ".gemini" / "config" / "plugins" / "codex-bridge"
         print(f"Installing Antigravity global plugin to {dst} ...")
         _copy_plugin_tree(REPO_ROOT, dst)
-        _write_plugin_configs(dst, cfg, python_cmd, codex_home, codex_cmd)
+        _write_plugin_configs(dst, cfg, python_cmd, codex_home, codex_cmd, hosts_file=hosts_file)
         print("\nDone! Open Antigravity -> Customizations -> Plugins to verify 'Codex Bridge' is enabled.")
         print("Test with 0 tokens by asking Antigravity: 'Check my Codex quota with codex_status'.")
     elif target == "antigravity-workspace":
@@ -437,16 +574,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         dst = Path(ws).expanduser().resolve() / ".agents" / "plugins" / "codex-bridge"
         print(f"Installing Antigravity workspace plugin to {dst} ...")
         _copy_plugin_tree(REPO_ROOT, dst)
-        _write_plugin_configs(dst, cfg, python_cmd, codex_home, codex_cmd)
+        _write_plugin_configs(dst, cfg, python_cmd, codex_home, codex_cmd, hosts_file=hosts_file)
         print("\nDone! Open that workspace in Antigravity to activate the plugin.")
     elif target == "gemini-cli":
         settings_path = Path.home() / ".gemini" / "settings.json"
         print(f"Registering codex-bridge MCP server in {settings_path} ...")
-        _install_gemini_cli_settings(settings_path, REPO_ROOT, cfg, python_cmd, codex_home, codex_cmd)
+        _install_gemini_cli_settings(
+            settings_path, REPO_ROOT, cfg, python_cmd, codex_home, codex_cmd, hosts_file=hosts_file
+        )
         print("\nDone! Launch `gemini` and run `/mcp` to verify `codex-bridge` tools are connected.")
     elif target == "in-place":
         print(f"Configuring repository in place at {REPO_ROOT} ...")
-        _write_plugin_configs(REPO_ROOT, cfg, python_cmd, codex_home, codex_cmd)
+        _write_plugin_configs(REPO_ROOT, cfg, python_cmd, codex_home, codex_cmd, hosts_file=hosts_file)
         print("\nDone! Point Antigravity or your MCP client to this folder.")
 
     return 0

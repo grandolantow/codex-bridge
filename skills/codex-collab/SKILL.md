@@ -28,6 +28,7 @@ When the user asks to **configure, tune, or inspect `codex-bridge`** (or before 
    - **Quota & Budget Guardrails**: Weekly hard stop `80%`, rolling 24h delta cap `+20%`, per-turn blended ceiling `500,000`, zero silent paid-credit spend
    - **Anti-Loop Checkpoints**: `code` `200 steps / 300 tools`, `review/brainstorm` `120 steps / 200 tools`
    - **Warm Auto-Compact Watchdog**: Enabled, `40–52 min` idle window, `>= 200K` context tokens (0 LLM orchestration tokens)
+   - **Optional Local Fleet Monitor (`npu-top` / GPU cache)**: Disabled by default; enable for 0-token cluster availability in `codex_status` (`http://127.0.0.1:8788/api/agent/servers`) via `python scripts/setup.py --yes --enable-fleet-monitor` (auto-detects local `npu-top` or installs the bundled zero-dependency `scripts/fleet_monitor_server.py` + `start_fleet_monitor.*` launcher).
 3. To apply user changes cleanly, either edit `codex_bridge.config.json` in the plugin root (or `$PLUGIN_DATA/codex_bridge.config.json`) or guide the user to run `python scripts/setup.py` (`./install.ps1` / `./install.sh`), then reload the plugin.
 
 ---

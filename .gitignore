@@ -1,6 +1,9 @@
 # Local runtime state & personal overrides (never commit!)
 .codex_bridge_ledger.jsonl
 codex_bridge.config.json
+fleet_hosts.json
+start_fleet_monitor.cmd
+start_fleet_monitor.sh
 
 # Python artifacts
 __pycache__/

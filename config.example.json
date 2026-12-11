@@ -41,5 +41,10 @@
     "min_context_tokens": 200000,
     "poll_seconds": 60.0
   },
+  "fleet_monitor": {
+    "enabled": false,
+    "type": "npu-top",
+    "url": "http://127.0.0.1:8788"
+  },
   "disable_multi_agent": true
 }

@@ -30,6 +30,7 @@ Pairing **Gemini** (strong long-context planning, diff auditing, and clear human
 - **Pre-Expiration Warm Auto-Compact Watchdog (0 LLM Orchestration Cost)**: Pure-Python timer that automatically runs `thread/compact/start` when a large thread (`>= 200K` context) has been idle for `40–52 min` — compressing it while KV cache is still warm and skipping once past the warm window.
 - **Dynamic Backoff `codex_wait`**: Escalates wait windows (`120s → 180s → 240s → 300s`) while waking instantaneously on completion, user-input prompt, or guardrail trigger.
 - **Two-Way Interaction & Read-Only Forked Review**: Supports mid-turn `codex_steer`, `codex_respond` for approvals/questions, and `codex_fork_review` to fork a coding thread into a strictly `read-only` audit thread without polluting the parent thread.
+- **Optional 0-Token Local Fleet Monitor (`npu-top` / GPU Cache)**: Opt-in `fleet_monitor` integrates with an existing `npu-top` daemon OR our bundled zero-dependency `scripts/fleet_monitor_server.py` (`GET /api/agent/servers` on `127.0.0.1:8788`, bypassing `HTTP_PROXY`), so agents check Ascend NPU / NVIDIA GPU cluster availability with 0 LLM tokens instead of spamming SSH `npu-smi`/`nvidia-smi` polls.
 - **Zero Dependencies & Cross-Platform**: Python 3.10+ stdlib only. Works on **Windows** (with Win32 Job Object `KILL_ON_JOB_CLOSE` + unelevated sandbox + npm shim auto-resolution), **macOS**, and **Linux**.
 
 ---
@@ -87,10 +88,13 @@ chmod +x install.sh
 ./install.sh
 ```
 
-Non-interactive installation (accept recommended defaults immediately):
+Non-interactive installation (accept recommended defaults immediately — ideal for agent one-click install):
 ```bash
 python3 scripts/setup.py --yes --target antigravity-global
 # Other targets: antigravity-workspace, gemini-cli, in-place
+
+# One-click install WITH local cached fleet monitor (auto-detects `npu-top` or sets up built-in `fleet_monitor_server.py`):
+python3 scripts/setup.py --yes --target antigravity-global --enable-fleet-monitor --fleet-url http://127.0.0.1:8788
 ```
 
 ### Manual Installation Options
@@ -154,6 +158,19 @@ Configuration precedence (highest to lowest):
 | `limits.review_auto_xhigh` | `true` | `CODEX_BRIDGE_REVIEW_AUTO_XHIGH` | Allow `review`/`brainstorm` to escalate to `xhigh` on hard bugs |
 | `disable_multi_agent` | `true` | `CODEX_BRIDGE_DISABLE_MULTI_AGENT` | Disable Codex internal nested subagents |
 | `auto_compact.enabled` | `true` (`40–52m`, `>=200K`) | `CODEX_BRIDGE_AUTO_COMPACT` | Warm pre-expiration auto-compact watchdog |
+| `fleet_monitor.enabled` / `url` | `false` / `http://127.0.0.1:8788` | `CODEX_BRIDGE_FLEET_URL` / `_ENABLED` | Optional 0-token local `npu-top` / GPU cache monitor (`GET /api/agent/servers`) |
+
+#### Optional: 0-Token Cluster Fleet Monitor (`npu-top` / Built-in Server)
+
+If you work on remote Ascend NPU or NVIDIA GPU servers and want to stop agents from burning tokens on repeated SSH `npu-smi` / `nvidia-smi` polls:
+
+1. Run one-click setup with `--enable-fleet-monitor`:
+   ```bash
+   python3 scripts/setup.py --yes --target antigravity-global --enable-fleet-monitor
+   ```
+   The installer automatically detects if `npu-top` is already installed; otherwise it generates a ready-to-run launcher (`start_fleet_monitor.cmd` / `start_fleet_monitor.sh`) backed by the bundled zero-dependency [`scripts/fleet_monitor_server.py`](scripts/fleet_monitor_server.py) (edit `fleet_hosts.json` from [`fleet_hosts.example.json`](fleet_hosts.example.json)).
+2. Start the background daemon (`./start_fleet_monitor.sh` or `start_fleet_monitor.cmd`).
+3. `codex_status` now returns a compact `fleet_monitor` summary with 0 tokens (automatically bypassing `HTTP_PROXY` for `127.0.0.1`), and Codex receives efficiency instructions to prefer the cached monitor over raw SSH polling.
 
 You can re-run `python3 scripts/setup.py` at any time — or simply ask Gemini *"Help me customize codex-bridge models and quota guardrails"* — to adjust these interactively.
 
