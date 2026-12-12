@@ -12,8 +12,8 @@ description: >-
 
 ## Operating Model: User ↔ Gemini (Proxy) ↔ Codex (Execution Engine)
 
-- **Gemini (You — Long-Context Architect, Auditor & Budget Gatekeeper)** owns human communication, architecture & planning, cross-turn invariants, line-by-line diff audits, concise user summaries, and targeted 1–3 file core edits. Delegate parallel read-only exploration, log/test runs, and low-risk code (scripts, unit tests/mocks, configs, docs) to lightweight `flash` subagents. **Always prefix every Gemini subagent `Role`/`Name`/worker name with `<Model> <Effort>`** (e.g., `Flash Default Test Runner`, `Pro High Independent Auditor`, or `flash-def-audit` in `/swarm`).
-- **Codex (`codex-bridge` MCP — Warm Persistent Threads)** handles heavy multi-file refactors, low-level systems/kernel coding, and deep multi-round self-fixing coding+test loops inside warm persistent threads (~95%–99% Prompt Cache hit, internal nested subagents disabled by default).
+- **Gemini (You — Long-Context Architect, Auditor & Budget Gatekeeper)** owns human communication, architecture & planning, cross-turn invariants, line-by-line diff audits, concise user summaries, and targeted 1–3 file core edits. Delegate parallel read-only exploration, log/test runs, and low-risk code (scripts, unit tests/mocks, configs, docs) to lightweight `flash` subagents. **Always prefix every Gemini subagent `Role`/`Name`/worker name with `<Model> <Effort>`** (e.g., `Flash Default Test Runner`, `Pro High Independent Auditor`, or `flash-def-audit` in `/swarm`), and **always default to the latest available version** of each model family unless the user explicitly pins an older version.
+- **Codex (`codex-bridge` MCP — Warm Persistent Threads)** handles heavy multi-file refactors, low-level systems/kernel coding, and deep multi-round self-fixing coding+test loops inside warm persistent threads (~95%–99% Prompt Cache hit, internal nested subagents disabled by default). By default, `codex-bridge` resolves `"latest"` (or `"latest:<family>"`) dynamically via `codex app-server` `model/list` (0 tokens) so new Codex model releases are used automatically.
 - **Never dump raw, cryptic Codex logs onto the user.** Always inspect the actual diffs and verification output, then report clearly in the user's language: what changed, what was verified, token/quota spent, and any decision needed.
 
 ---
@@ -24,7 +24,7 @@ When the user asks to **configure, tune, or inspect `codex-bridge`** (or before 
 
 1. Call `codex_status` (0 tokens) to inspect active `defaults` (`role_presets`, `max_weekly_quota_pct`, `max_weekly_delta_24h_pct`, `max_turn_blended_tokens`, `max_tool_calls_by_role`, `max_model_steps_by_role`, `auto_compact`, `config_path`).
 2. Present the **recommended defaults** clearly in a compact table and ask the user whether to keep them or customize:
-   - **Models & Effort**: `code` (`<inherit ~/.codex/config.toml>`, `medium`), `review` (`<inherit>`, `high`), `brainstorm` (`<inherit>`, `high`)
+   - **Models & Effort**: `code` (`latest`, `medium`), `review` (`latest`, `high`), `brainstorm` (`latest`, `high`) — auto-resolves the newest available model from `model/list` (also supports `latest:<family>` or any explicit pinned model ID; check `resolved_role_models` in `codex_status`)
    - **Quota & Budget Guardrails**: Weekly hard stop `80%`, rolling 24h delta cap `+20%`, per-turn blended ceiling `500,000`, zero silent paid-credit spend
    - **Anti-Loop Checkpoints**: `code` `200 steps / 300 tools`, `review/brainstorm` `120 steps / 200 tools`
    - **Warm Auto-Compact Watchdog**: Enabled, `40–52 min` idle window, `>= 200K` context tokens (0 LLM orchestration tokens)
@@ -87,6 +87,6 @@ When the user asks to **configure, tune, or inspect `codex-bridge`** (or before 
 
 | Role | Default Model | Default Effort | Sandbox | Typical Use |
 | :--- | :--- | :--- | :--- | :--- |
-| `code` | Inherit `~/.codex/config.toml` (configurable) | `medium` (`high` only for hard low-level/concurrency code) | `workspace-write` | Heavy multi-file implementation & self-fixing test loops |
-| `review` | Inherit `~/.codex/config.toml` (configurable) | `high` (`xhigh` after 2 failed `high` attempts) | `read-only` | Forked read-only audit via `codex_fork_review` |
-| `brainstorm` | Inherit `~/.codex/config.toml` (configurable) | `high` (`xhigh` after 2 failed `high` attempts) | `read-only` | Deep root-cause analysis on hard bugs or perf gaps |
+| `code` | `latest` (auto-resolved via `model/list`, fallback `~/.codex/config.toml`) | `medium` (`high` only for hard low-level/concurrency code) | `workspace-write` | Heavy multi-file implementation & self-fixing test loops |
+| `review` | `latest` (auto-resolved via `model/list`, fallback `~/.codex/config.toml`) | `high` (`xhigh` after 2 failed `high` attempts) | `read-only` | Forked read-only audit via `codex_fork_review` |
+| `brainstorm` | `latest` (auto-resolved via `model/list`, fallback `~/.codex/config.toml`) | `high` (`xhigh` after 2 failed `high` attempts) | `read-only` | Deep root-cause analysis on hard bugs or perf gaps |

@@ -300,6 +300,11 @@ MOCK_APP_SERVER_CODE = textwrap.dedent(
                 "rateLimits": rl,
                 "rateLimitsByLimitId": {"codex": rl},
             }})
+        elif method == "model/list":
+            if "models" in state:
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"data": state["models"], "nextCursor": None}})
+            else:
+                send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "model/list unsupported"}})
         elif method == "thread/start":
             thread_seq += 1
             tid = f"thr-{thread_seq}"
@@ -998,6 +1003,82 @@ class McpStdioAndSetupTests(unittest.TestCase):
                 os.environ.pop("CODEX_BRIDGE_FLEET_URL", None)
             else:
                 os.environ["CODEX_BRIDGE_FLEET_URL"] = prev_fleet
+
+
+    def test_21_latest_model_resolution(self) -> None:
+        """Pure catalog resolver + mock E2E verification of default 'latest' and 'latest:<family>' resolution."""
+        catalog = [
+            {"id": "gpt-5.2-codex", "isDefault": True, "hidden": False, "upgrade": "gpt-5.3-codex"},
+            {"id": "gpt-5.3-codex", "isDefault": False, "hidden": False, "upgrade": None},
+            {"id": "gpt-5.10-codex", "isDefault": False, "hidden": False, "upgrade": None},
+            {"id": "gpt-5.2-mini", "isDefault": False, "hidden": False, "upgrade": None},
+            {"id": "gpt-5.1-mini", "isDefault": False, "hidden": False, "upgrade": None},
+            {"id": "gpt-9.9-codex", "isDefault": False, "hidden": True, "upgrade": None},
+        ]
+        # 1. Default 'latest' follows .upgrade pointer on default model
+        self.assertEqual(cbm.resolve_model_from_catalog("latest", catalog), "gpt-5.3-codex")
+        self.assertEqual(cbm.resolve_model_from_catalog("", catalog), "gpt-5.3-codex")
+        # 2. Family selector 'latest:<family>' compares numeric versions (5.10 > 5.3 > 5.2) and ignores hidden
+        self.assertEqual(cbm.resolve_model_from_catalog("latest:codex", catalog), "gpt-5.10-codex")
+        self.assertEqual(cbm.resolve_model_from_catalog("latest:mini", catalog), "gpt-5.2-mini")
+        # 3. Explicit pinned model ID is preserved verbatim
+        self.assertEqual(cbm.resolve_model_from_catalog("gpt-5.1-mini", catalog), "gpt-5.1-mini")
+        # 4. Empty catalog falls back cleanly
+        self.assertEqual(cbm.resolve_model_from_catalog("latest", [], fallback=""), "")
+        self.assertEqual(cbm.resolve_model_from_catalog("latest:codex", [], fallback="fb-model"), "fb-model")
+
+        # 5. Mock E2E with model/list enabled: verify codex_status & codex_start resolve latest automatically
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_script = td_path / "mock_app_server.py"
+            fake_script.write_text(MOCK_APP_SERVER_CODE, encoding="utf-8")
+            prev_cmd = os.environ.get("CODEX_BRIDGE_CMD_JSON")
+            prev_state = os.environ.get("MOCK_STATE_JSON")
+            os.environ["CODEX_BRIDGE_CMD_JSON"] = json.dumps([sys.executable, "-u", str(fake_script)])
+            os.environ["MOCK_STATE_JSON"] = json.dumps(
+                {
+                    "scenario": "normal",
+                    "weekly_pct": 5,
+                    "credits": 1000.0,
+                    "models": [
+                        {"id": "gpt-5.4-codex", "isDefault": True, "hidden": False, "upgrade": None},
+                        {"id": "gpt-5.3-codex", "isDefault": False, "hidden": False, "upgrade": None},
+                        {"id": "gpt-5.4-mini", "isDefault": False, "hidden": False, "upgrade": None},
+                    ],
+                }
+            )
+            try:
+                bridge = cbm.CodexBridge(ledger_path=td_path / "ledger.jsonl")
+                try:
+                    st = bridge.tool_status()
+                    self.assertEqual(st["defaults"]["resolved_role_models"]["code"], "gpt-5.4-codex")
+                    self.assertEqual(len(st["available_models"]), 3)
+
+                    res = bridge.tool_start({"role": "code", "prompt": "hi", "cwd": str(td_path)})
+                    self.assertEqual(res["status"], "completed")
+                    self.assertEqual(res["model"], "gpt-5.4-codex")
+                    tid = res["thread_id"]
+
+                    # Explicit family selector
+                    res2 = bridge.tool_start({"role": "review", "model": "latest:mini", "prompt": "check", "cwd": str(td_path)})
+                    self.assertEqual(res2["status"], "completed")
+                    self.assertEqual(res2["model"], "gpt-5.4-mini")
+
+                    # Resuming warm thread without model arg preserves thread's existing model
+                    res3 = bridge.tool_start({"role": "code", "thread_id": tid, "prompt": "follow up", "cwd": str(td_path)})
+                    self.assertEqual(res3["status"], "completed")
+                    self.assertEqual(res3["model"], "gpt-5.4-codex")
+                finally:
+                    bridge.shutdown()
+            finally:
+                if prev_cmd is None:
+                    os.environ.pop("CODEX_BRIDGE_CMD_JSON", None)
+                else:
+                    os.environ["CODEX_BRIDGE_CMD_JSON"] = prev_cmd
+                if prev_state is None:
+                    os.environ.pop("MOCK_STATE_JSON", None)
+                else:
+                    os.environ["MOCK_STATE_JSON"] = prev_state
 
 
 if __name__ == "__main__":

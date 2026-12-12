@@ -42,9 +42,9 @@ PLUGIN_COPY_ITEMS = [
 
 RECOMMENDED_CONFIG: Dict[str, Any] = {
     "roles": {
-        "code": {"model": "", "effort": "medium", "sandbox": "workspace-write"},
-        "review": {"model": "", "effort": "high", "sandbox": "read-only"},
-        "brainstorm": {"model": "", "effort": "high", "sandbox": "read-only"},
+        "code": {"model": "latest", "effort": "medium", "sandbox": "workspace-write"},
+        "review": {"model": "latest", "effort": "high", "sandbox": "read-only"},
+        "brainstorm": {"model": "latest", "effort": "high", "sandbox": "read-only"},
     },
     "limits": {
         "max_weekly_quota_pct": 80.0,
@@ -144,7 +144,9 @@ def _print_summary(cfg: Dict[str, Any], python_cmd: str, codex_home: str, codex_
     ac = cfg["auto_compact"]
 
     def _fmt_model(m: str) -> str:
-        return m if m else "<inherit ~/.codex/config.toml>"
+        if not m or m.lower() == "latest":
+            return "latest (auto-resolve via model/list, fallback ~/.codex/config.toml)"
+        return m
 
     print("\n================ Recommended / Selected Configuration ================")
     print(f"  Python executable      : {python_cmd}")
@@ -202,7 +204,7 @@ def _interactive_configure(
                 codex_cmd = [raw_cmd]
 
     print("\n--- Step 2: Role Model & Reasoning Effort Presets ---")
-    print("  Tip: Leave model empty to inherit your ~/.codex/config.toml default model.")
+    print("  Tip: 'latest' auto-resolves the newest available model via `model/list` (supports 'latest:<family>' or explicit model ID).")
     for role in ("code", "review", "brainstorm"):
         r = cfg["roles"][role]
         r["model"] = _prompt(f"{role} model", r["model"])

@@ -1,18 +1,18 @@
 {
-  "_comment": "Copy to codex_bridge.config.json (or run `python scripts/setup.py`) to customize. Empty model strings inherit your ~/.codex/config.toml default.",
+  "_comment": "Copy to codex_bridge.config.json (or run `python scripts/setup.py`) to customize. 'latest' auto-resolves the newest available model via `model/list` (fallback: ~/.codex/config.toml). Also supports 'latest:<family>' or an explicit model ID.",
   "roles": {
     "code": {
-      "model": "",
+      "model": "latest",
       "effort": "medium",
       "sandbox": "workspace-write"
     },
     "review": {
-      "model": "",
+      "model": "latest",
       "effort": "high",
       "sandbox": "read-only"
     },
     "brainstorm": {
-      "model": "",
+      "model": "latest",
       "effort": "high",
       "sandbox": "read-only"
     }

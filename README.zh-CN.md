@@ -146,9 +146,9 @@ git clone https://github.com/grandolantow/codex-bridge.git ~/.gemini/config/plug
 
 | 配置项 | 推荐默认值 | 环境变量覆盖 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `roles.code.model` / `effort` | `""`（继承 `~/.codex/config.toml`） / `medium` | `CODEX_BRIDGE_CODE_MODEL` / `_EFFORT` | 主力编码角色（`workspace-write`） |
-| `roles.review.model` / `effort` | `""` / `high` | `CODEX_BRIDGE_REVIEW_MODEL` / `_EFFORT` | 分叉只读审查角色（`read-only`） |
-| `roles.brainstorm.model` / `effort` | `""` / `high` | `CODEX_BRIDGE_BRAINSTORM_MODEL` / `_EFFORT` | 疑难攻坚分析角色（`read-only`） |
+| `roles.code.model` / `effort` | `"latest"`（通过 `model/list` 自动解析最新模型） / `medium` | `CODEX_BRIDGE_CODE_MODEL` / `_EFFORT` | 主力编码角色（`workspace-write`），支持 `latest:<family>` 或指定模型 ID |
+| `roles.review.model` / `effort` | `"latest"` / `high` | `CODEX_BRIDGE_REVIEW_MODEL` / `_EFFORT` | 分叉只读审查角色（`read-only`） |
+| `roles.brainstorm.model` / `effort` | `"latest"` / `high` | `CODEX_BRIDGE_BRAINSTORM_MODEL` / `_EFFORT` | 疑难攻坚分析角色（`read-only`） |
 | `limits.max_weekly_quota_pct` | `80.0` | `CODEX_BRIDGE_MAX_WEEKLY_QUOTA_PCT` | 周额度硬熔断线（%） |
 | `limits.max_weekly_delta_24h_pct` | `20.0` | `CODEX_BRIDGE_MAX_WEEKLY_DELTA_24H_PCT` | 滚动 24 小时周额度增量上限（%） |
 | `limits.max_turn_blended_tokens` | `500000` | `CODEX_BRIDGE_MAX_TURN_BLENDED_TOKENS` | 单轮未缓存输入+输出 Token 上限 |

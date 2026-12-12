@@ -73,6 +73,7 @@ MAX_WAIT_SECONDS = 300.0
 INTERRUPT_GRACE_SECONDS = 10.0
 DEFAULT_WARM_KV_MINUTES = 50.0
 DEFAULT_LARGE_CTX_TOKENS = 250_000
+DEFAULT_MODEL_CACHE_TTL_SECONDS = 600.0
 
 # Pre-expiration warm auto-compact watchdog (pure local Python timer, 0 LLM orchestration cost)
 DEFAULT_AUTO_COMPACT_ENABLED = True
@@ -106,14 +107,100 @@ _WIN_SHELL_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Default role presets: empty model ("") inherits the user's ~/.codex/config.toml default model.
-# Users can customize models/efforts via `codex_bridge.config.json` (created by `scripts/setup.py`)
-# or environment variables (`CODEX_BRIDGE_CODE_MODEL`, `CODEX_BRIDGE_REVIEW_MODEL`, etc.).
+# Default role presets: "latest" auto-resolves the newest visible default model from
+# `codex app-server`'s `model/list` RPC (falling back to ~/.codex/config.toml if unavailable).
+# Also supports "latest:<family>" (e.g. "latest:codex") or any explicit pinned model ID via
+# `codex_bridge.config.json` (created by `scripts/setup.py`) or `CODEX_BRIDGE_*_MODEL` env vars.
 ROLE_PRESETS: Dict[str, Dict[str, str]] = {
-    "code": {"model": "", "effort": "medium", "sandbox": "workspace-write"},
-    "review": {"model": "", "effort": "high", "sandbox": "read-only"},
-    "brainstorm": {"model": "", "effort": "high", "sandbox": "read-only"},
+    "code": {"model": "latest", "effort": "medium", "sandbox": "workspace-write"},
+    "review": {"model": "latest", "effort": "high", "sandbox": "read-only"},
+    "brainstorm": {"model": "latest", "effort": "high", "sandbox": "read-only"},
 }
+
+_MODEL_VERSION_RE = re.compile(r"(?:^|[-_a-zA-Z])(\d+(?:\.\d+)*)(?:$|[-_])")
+
+
+def extract_model_version_tuple(slug: str) -> Tuple[int, ...]:
+    """Extracts the primary numeric version tuple from a model slug (e.g., 'gpt-5.10-codex' -> (5, 10))."""
+    m = _MODEL_VERSION_RE.search(str(slug or ""))
+    if not m:
+        return ()
+    try:
+        return tuple(int(part) for part in m.group(1).split("."))
+    except ValueError:
+        return ()
+
+
+def resolve_model_from_catalog(spec: str, models: List[Dict[str, Any]], fallback: str = "") -> str:
+    """Resolves a model selector against `model/list` entries.
+
+    Supported selectors:
+      - "" / "latest" / "auto": picks the newest visible default model (following `.upgrade` if present).
+      - "latest:<family>": picks the highest-version visible model matching `<family>` (e.g., "latest:codex").
+      - Any explicit model ID: preserved as-is so callers can still pin a specific model when desired.
+    """
+    raw = str(spec or "").strip()
+    low = raw.lower()
+    is_dynamic = (low in ("", "latest", "auto")) or low.startswith("latest:")
+    if not is_dynamic:
+        return raw
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    visible: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(models or []):
+        if not isinstance(entry, dict):
+            continue
+        mid = str(entry.get("id") or entry.get("model") or "").strip()
+        if not mid:
+            continue
+        norm = {
+            "id": mid,
+            "is_default": bool(entry.get("isDefault") or entry.get("is_default")),
+            "hidden": bool(entry.get("hidden", False)),
+            "upgrade": str(entry.get("upgrade") or "").strip() or None,
+            "priority_index": int(entry.get("priority_index", idx)),
+        }
+        by_id[mid] = norm
+        if not norm["hidden"]:
+            visible.append(norm)
+
+    def _follow_upgrade(model_id: str) -> str:
+        seen = set()
+        cur = model_id
+        while cur and cur not in seen:
+            seen.add(cur)
+            nxt = (by_id.get(cur) or {}).get("upgrade")
+            if not nxt:
+                break
+            cur = str(nxt).strip()
+        return cur
+
+    if not visible:
+        return fallback
+
+    def _pick_default_latest() -> str:
+        for m in visible:
+            if m["is_default"]:
+                return _follow_upgrade(m["id"])
+        return _follow_upgrade(visible[0]["id"])
+
+    if low.startswith("latest:"):
+        family = low.split(":", 1)[1].strip()
+        if not family:
+            return _pick_default_latest()
+        exact_token = [
+            m for m in visible if family in re.split(r"[-_./]+", m["id"].lower())
+        ]
+        candidates = exact_token or [m for m in visible if family in m["id"].lower()]
+        if candidates:
+            best = max(
+                candidates,
+                key=lambda m: (extract_model_version_tuple(m["id"]), -m["priority_index"]),
+            )
+            return _follow_upgrade(best["id"])
+        return _pick_default_latest()
+
+    return _pick_default_latest()
 
 DEFAULT_REVIEW_AUTO_XHIGH = True
 DEFAULT_DISABLE_MULTI_AGENT = True
@@ -1089,6 +1176,8 @@ class CodexBridge:
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
         self._auto_compact_history: collections.deque[Dict[str, Any]] = collections.deque(maxlen=20)
+        self._models_cache: List[Dict[str, Any]] = []
+        self._models_cache_at: float = 0.0
 
     def _build_thread_config_overrides(self, service_tier: str) -> Dict[str, Any]:
         cfg_obj: Dict[str, Any] = {"service_tier": service_tier}
@@ -1872,6 +1961,57 @@ class CodexBridge:
             )
         return (snap if snap.get("valid") else None), summary
 
+    def fetch_available_models(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        """Fetches available Codex models via 0-token `model/list` RPC with short in-memory TTL cache."""
+        now_ts = time.time()
+        with self._lock:
+            if (
+                not force_refresh
+                and self._models_cache
+                and (now_ts - self._models_cache_at) < DEFAULT_MODEL_CACHE_TTL_SECONDS
+            ):
+                return list(self._models_cache)
+        try:
+            self.ensure_started()
+            resp = self._rpc_call("model/list", {}, timeout=15.0)
+            if "error" in resp and resp["error"]:
+                return list(self._models_cache)
+            res = resp.get("result") or {}
+            raw_list = res.get("data") or res.get("models") or []
+            parsed: List[Dict[str, Any]] = []
+            for idx, item in enumerate(raw_list):
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or item.get("model") or "").strip()
+                if not mid:
+                    continue
+                parsed.append(
+                    {
+                        "id": mid,
+                        "is_default": bool(item.get("isDefault") or item.get("is_default")),
+                        "hidden": bool(item.get("hidden", False)),
+                        "upgrade": str(item.get("upgrade") or "").strip() or None,
+                        "priority_index": idx,
+                    }
+                )
+            with self._lock:
+                if parsed:
+                    self._models_cache = parsed
+                    self._models_cache_at = time.time()
+                return list(self._models_cache)
+        except Exception as exc:
+            log_err(f"model/list warning: {exc}")
+            with self._lock:
+                return list(self._models_cache)
+
+    def resolve_model(self, spec: str, *, fallback: str = "", force_refresh: bool = False) -> str:
+        raw = str(spec or "").strip()
+        low = raw.lower()
+        if raw and low not in ("latest", "auto") and not low.startswith("latest:"):
+            return raw
+        catalog = self.fetch_available_models(force_refresh=force_refresh)
+        return resolve_model_from_catalog(raw, catalog, fallback=fallback)
+
     def check_preflight_guards(
         self,
         *,
@@ -2026,6 +2166,16 @@ class CodexBridge:
 
     def tool_status(self) -> Dict[str, Any]:
         quota, summary = self.fetch_live_quota(record_snapshot=True)
+        models_catalog = self.fetch_available_models(force_refresh=True)
+        resolved_role_models = {
+            r: resolve_model_from_catalog(p["model"], models_catalog, fallback="") or "<inherit ~/.codex/config.toml>"
+            for r, p in self.role_presets.items()
+        }
+        visible_models = [
+            {"id": m["id"], "is_default": m["is_default"]}
+            for m in models_catalog
+            if not m.get("hidden")
+        ]
         now_ts = time.time()
         with self._lock:
             threads_out = []
@@ -2068,6 +2218,7 @@ class CodexBridge:
             "defaults": {
                 "config_path": self.config.get("config_path"),
                 "role_presets": self.role_presets,
+                "resolved_role_models": resolved_role_models,
                 "max_weekly_quota_pct": self.default_max_weekly_quota_pct,
                 "max_weekly_delta_24h_pct": self.default_max_weekly_delta_24h_pct,
                 "max_tool_calls_by_role": self.default_max_tool_calls_by_role,
@@ -2095,6 +2246,7 @@ class CodexBridge:
                 },
                 "service_tier": "default",
             },
+            "available_models": visible_models,
             "active_threads": threads_out,
             "reusable_threads": self.ledger.reusable_threads(in_progress_ids=in_prog_ids),
             "auto_compact_history": compact_hist,
@@ -2118,7 +2270,8 @@ class CodexBridge:
             return {"status": "error", "error": f"cwd does not exist: {cwd}"}
         cwd = str(Path(cwd).resolve())
 
-        model = str(args.get("model") if args.get("model") is not None else preset["model"]).strip()
+        explicit_model = args.get("model")
+        model_spec = str(explicit_model if explicit_model is not None else preset["model"]).strip()
         effort = str(args.get("effort") or preset["effort"])
         sandbox = str(args.get("sandbox") or preset["sandbox"])
         service_tier = str(args.get("service_tier") or "default")
@@ -2179,6 +2332,12 @@ class CodexBridge:
 
         self.ensure_started()
 
+        if thread_id and explicit_model is None and thread_id in self._threads:
+            existing_model = str((self._threads.get(thread_id) or {}).get("model") or "").strip()
+            model = "" if existing_model == "default" else existing_model
+        else:
+            model = self.resolve_model(model_spec, fallback="")
+
         # Start or resume thread with explicit security/tier parameters
         if not thread_id:
             start_params: Dict[str, Any] = {
@@ -2198,7 +2357,7 @@ class CodexBridge:
                 return {"status": "error", "error": f"thread/start failed: {t_resp['error']}"}
             thread_obj = (t_resp.get("result") or {}).get("thread") or {}
             thread_id = thread_obj.get("id")
-            resolved_model = model or str(thread_obj.get("model") or "default")
+            resolved_model = model or str((t_resp.get("result") or {}).get("model") or thread_obj.get("model") or "default")
             if not thread_id:
                 return {"status": "error", "error": f"thread/start did not return thread.id: {t_resp}"}
             with self._lock:
@@ -2360,7 +2519,7 @@ class CodexBridge:
 
         cwd = str(args.get("cwd") or (self._threads.get(source_thread_id) or {}).get("cwd") or os.getcwd())
         cwd = str(Path(cwd).resolve())
-        model = str(args.get("model") if args.get("model") is not None else self.role_presets["review"]["model"]).strip()
+        model_spec = str(args.get("model") if args.get("model") is not None else self.role_presets["review"]["model"]).strip()
         effort = str(args.get("effort") or self.role_presets["review"]["effort"])
         service_tier = str(args.get("service_tier") or "default")
         sandbox = "read-only"  # Always strictly read-only for review
@@ -2389,6 +2548,7 @@ class CodexBridge:
             return {"status": "blocked", "reason": blocked, "summary_24h": summary}
 
         self.ensure_started()
+        model = self.resolve_model(model_spec, fallback="")
 
         # Always fork into a fresh read-only thread with explicit config so parent coding thread is never polluted
         fork_params: Dict[str, Any] = {
@@ -2409,7 +2569,7 @@ class CodexBridge:
             return {"status": "error", "error": f"thread/fork failed: {f_resp['error']}"}
         forked_obj = (f_resp.get("result") or {}).get("thread") or {}
         forked_id = forked_obj.get("id")
-        resolved_model = model or str(forked_obj.get("model") or "default")
+        resolved_model = model or str((f_resp.get("result") or {}).get("model") or forked_obj.get("model") or "default")
         if not forked_id:
             return {"status": "error", "error": f"thread/fork did not return thread.id: {f_resp}"}
 
@@ -2597,7 +2757,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "prompt": {"type": "string", "description": "Tight, scoped technical instructions naming exact files, line ranges, key signatures, and verification commands."},
                 "cwd": {"type": "string", "description": "Absolute working directory path."},
                 "thread_id": {"type": "string", "description": "Existing warm thread_id to reuse (preserves Prompt Cache)."},
-                "model": {"type": "string", "description": "Optional model override (defaults to configured role preset or ~/.codex/config.toml default model)."},
+                "model": {"type": "string", "description": "Optional model override. Defaults to 'latest' (auto-resolves newest available model via model/list, falling back to ~/.codex/config.toml). Also supports 'latest:<family>' or any explicit model ID."},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh"]},
                 "sandbox": {"type": "string", "enum": ["read-only", "workspace-write"]},
                 "approval_policy": {"type": "string", "enum": ["never", "on-request", "untrusted"]},

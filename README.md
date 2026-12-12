@@ -147,9 +147,9 @@ Configuration precedence (highest to lowest):
 
 | Setting | Recommended Default | Env Override | Purpose |
 | :--- | :--- | :--- | :--- |
-| `roles.code.model` / `effort` | `""` (inherit `~/.codex/config.toml`) / `medium` | `CODEX_BRIDGE_CODE_MODEL` / `_EFFORT` | Primary heavy coding role (`workspace-write`) |
-| `roles.review.model` / `effort` | `""` / `high` | `CODEX_BRIDGE_REVIEW_MODEL` / `_EFFORT` | Forked `read-only` audit role |
-| `roles.brainstorm.model` / `effort` | `""` / `high` | `CODEX_BRIDGE_BRAINSTORM_MODEL` / `_EFFORT` | Targeted deep root-cause role (`read-only`) |
+| `roles.code.model` / `effort` | `"latest"` (auto-resolve newest via `model/list`) / `medium` | `CODEX_BRIDGE_CODE_MODEL` / `_EFFORT` | Primary heavy coding role (`workspace-write`); supports `latest:<family>` or explicit ID |
+| `roles.review.model` / `effort` | `"latest"` / `high` | `CODEX_BRIDGE_REVIEW_MODEL` / `_EFFORT` | Forked `read-only` audit role |
+| `roles.brainstorm.model` / `effort` | `"latest"` / `high` | `CODEX_BRIDGE_BRAINSTORM_MODEL` / `_EFFORT` | Targeted deep root-cause role (`read-only`) |
 | `limits.max_weekly_quota_pct` | `80.0` | `CODEX_BRIDGE_MAX_WEEKLY_QUOTA_PCT` | Hard weekly quota stop (%) |
 | `limits.max_weekly_delta_24h_pct` | `20.0` | `CODEX_BRIDGE_MAX_WEEKLY_DELTA_24H_PCT` | Rolling 24h weekly quota delta cap (%) |
 | `limits.max_turn_blended_tokens` | `500000` | `CODEX_BRIDGE_MAX_TURN_BLENDED_TOKENS` | Per-turn uncached+output token ceiling |
