@@ -28,7 +28,11 @@
   - **软收尾提醒 → 幂等 `turn/interrupt`**：临近步数/工具/Token 上限时先发一次柔和 `turn/steer` 催促收尾，超线后精准中断并完整保留热线程缓存。
 - **步数检查点 vs 额度硬红线分离**：区分防死循环的 `step_checkpoint`（Gemini 可检查进展、非死循环则自动续跑）与 `hard_budget_stop`（触及额度/积分/单轮 Token 红线，必须停下向用户确认）。
 - **过期前自动热压缩看门狗（0 LLM 调度开销）**：纯本地 Python 定时器，当单线程上下文 `>= 200K` 且闲置达到 `40–52 分钟` 时自动在 KV 仍热时触发 `thread/compact/start`，超过热窗则自动跳过避免冷压缩。
-- **动态退避等待 `codex_wait`**：省略 `wait_seconds` 时按 `120s → 180s → 240s → 300s` 自动拉长窗口，任务结束/需确认/触发护栏时毫秒级即时唤醒，杜绝短轮询撑爆主会话。
+- **加固版 P1 事件桥（零轮询异步唤醒 + 完整不截断输出）**：
+  - 通过原子事件文件（`<events_dir>/000001.json`）+ 内置 0-Token 后台监听脚本（`scripts/watch_codex_turn.py`），把 Codex 完成/需交互/触发护栏转化为原生异步唤醒，彻底消除反复轮询。
+  - 完整不截断的 `agent_message` 与 `diff` 原子落盘至 `<events_dir>/result.json` 并附带 SHA-256 校验（`full_output_path`、`agent_message_truncated`）；内置终态白名单（未知状态 fail-closed 为 `protocol_error`）、支持 `request_id` 的事务化审批队列、后台 `interrupt_timeout` 定时器与死进程事件目录安全清理。
+  - MCP stdio 服务端采用并发 `tools/call` 派发，运行中的 `codex_wait` 绝不阻塞 `codex_poll` / `codex_status` / `codex_steer` / `codex_interrupt`。
+- **动态退避等待 `codex_wait`**：省略 `wait_seconds` 时按 `120s → 150s`（严格低于 180s MCP 硬超时）自动适配窗口，任务结束/需确认/触发护栏时毫秒级即时唤醒。
 - **双向交互与只读分叉审查**：支持执行中插话纠偏（`codex_steer`）、转达审批/提问（`codex_respond`）以及从编码线程分叉出严格只读审查线程（`codex_fork_review`）。
 - **可选 0-Token 本地集群监控（兼容 `npu-top` / 内置 GPU·NPU 缓存服务）**：默认关闭零干扰；开启 `fleet_monitor` 后自动对接本机 `npu-top` 或内置零依赖 [`scripts/fleet_monitor_server.py`](scripts/fleet_monitor_server.py)（`http://127.0.0.1:8788/api/agent/servers`，自动绕过企业 `HTTP_PROXY`），让 Gemini 与 Codex 0 Token 查卡，彻底杜绝 SSH 反复 `npu-smi`/`nvidia-smi` 轮询烧上下文。
 - **零第三方依赖、全平台支持**：仅使用 Python 3.10+ 标准库，原生支持 **Windows**（内置 Win32 Job Object `KILL_ON_JOB_CLOSE` 防孤儿进程 + `unelevated` 沙箱 + npm shim 自动解析）、**macOS** 和 **Linux**。
@@ -42,9 +46,10 @@
                 │  架构统筹 · Diff 把关 · 预算闸门 · 沟通代理
                 │  (MCP stdio JSON-RPC 2.0)
                 ▼
-        server/codex_bridge_mcp.py   (零外部依赖)
+        server/codex_bridge_mcp.py   (零外部依赖 · 并发 stdio 派发)
           ├── 周额度 / 24h 增量 / 付费点数硬熔断
           ├── 软收尾 steer + 执行中幂等 turn/interrupt
+          ├── 加固版 P1 事件桥 (.codex_bridge_events/ + result.json)
           ├── 闲置 40–52m 热自动压缩看门狗 (0 LLM 开销)
           └── 本地账本 (.codex_bridge_ledger.jsonl)
                 │  (JSON-RPC stdio)
@@ -176,15 +181,16 @@ git clone https://github.com/grandolantow/codex-bridge.git ~/.gemini/config/plug
 
 ---
 
-## 暴露的 8 个 MCP 工具
+## 暴露的 9 个 MCP 工具
 
 | 工具名 | 消耗 | 功能 |
 | :--- | :--- | :--- |
 | `codex_status` | **0 Token** | 查服务端实时周/短窗额度、付费点数余额、24h 增量、生效配置、活跃线程与 `reusable_threads` 复用建议。 |
-| `codex_start` | Codex 轮次 | 新建或复用热线程执行 `code` / `review` / `brainstorm` 任务，全程带发射前与执行中硬熔断。 |
-| `codex_wait` | 0 Token | 等待运行中任务，采用动态退避窗口（`120s → 180s → 240s → 300s`），任务结束或需交互立即返回。 |
+| `codex_start` | Codex 轮次 | 新建或复用热线程执行 `code` / `review` / `brainstorm` 任务，全程带发射前与执行中硬熔断，返回 `watch_key`/`events_dir`。 |
+| `codex_wait` | 0 Token | 等待运行中任务，采用动态退避窗口（`120s → 150s`，严格低于 180s MCP 硬超时），任务结束或需交互立即返回。 |
+| `codex_poll` | **0 Token** | 非阻塞权威状态读取（`minimal` / `full`，支持 `turn_id` 过期校验与完整 `result.json` 路径 `full_output_path`）。 |
 | `codex_steer` | 当前轮次 | 不重启线程，直接向运行中的 Codex 注入中途纠偏指令。 |
-| `codex_respond` | 当前轮次 | 回传用户对 Codex 权限审批或提问（`requestUserInput`）的决定。 |
+| `codex_respond` | 当前轮次 | 回传用户对 Codex 权限审批或提问（`requestUserInput`）的决定（支持 `request_id` 与事务化投递状态回报）。 |
 | `codex_fork_review` | Codex 轮次 | 从编码热线程分叉出严格 `read-only` 审查线程，不污染主编码上下文。 |
 | `codex_interrupt` | 0 Token | 幂等中断当前运行轮次，完整保留热线程与 Prompt Cache。 |
 | `codex_close` | 0 Token | 任务彻底完成后取消订阅并释放 `app-server` 内存。 |
@@ -195,6 +201,7 @@ git clone https://github.com/grandolantow/codex-bridge.git ~/.gemini/config/plug
 
 ```bash
 python3 tests/test_codex_bridge.py -v
+python3 tests/test_event_bridge.py -v
 ```
 
 ---

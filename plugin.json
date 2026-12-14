@@ -1,8 +1,8 @@
 {
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
-  "version": "0.2.0",
-  "description": "Budget-guarded local MCP bridge connecting Gemini / Antigravity to OpenAI Codex app-server: warm persistent threads, 24h +20% weekly quota guard, zero silent credit drain, mid-turn interrupt, and pre-expiration warm auto-compact.",
+  "version": "0.3.0",
+  "description": "Budget-guarded local MCP bridge connecting Gemini / Antigravity to OpenAI Codex app-server: hardened P1 Event Bridge (0-poll async watcher + untruncated result.json), concurrent stdio dispatch, warm persistent threads, 24h +20% weekly quota guard, zero silent credit drain, mid-turn interrupt, and pre-expiration warm auto-compact.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "grandolantow",

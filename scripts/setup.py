@@ -287,7 +287,9 @@ def _copy_plugin_tree(src: Path, dst: Path) -> None:
             shutil.copytree(
                 s,
                 d,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".codex_bridge_ledger.jsonl"),
+                ignore=shutil.ignore_patterns(
+                    "__pycache__", "*.pyc", ".codex_bridge_ledger.jsonl", ".codex_bridge_events"
+                ),
             )
         else:
             shutil.copy2(s, d)

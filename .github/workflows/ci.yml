@@ -29,7 +29,9 @@ jobs:
           python -c "import json, pathlib; [json.loads(pathlib.Path(p).read_text(encoding='utf-8')) for p in ('plugin.json', 'gemini-extension.json', 'mcp_config.json', 'config.example.json', 'fleet_hosts.example.json')]"
 
       - name: Run offline unit tests
-        run: python tests/test_codex_bridge.py -v
+        run: |
+          python tests/test_codex_bridge.py -v
+          python tests/test_event_bridge.py -v
 
       - name: Smoke-test setup wizard (one-click workspace install + fleet monitor)
         run: python scripts/setup.py --yes --target antigravity-workspace --workspace "${{ runner.temp }}/smoke-ws" --enable-fleet-monitor

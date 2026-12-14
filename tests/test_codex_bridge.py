@@ -381,7 +381,7 @@ class CodexBridgeMockTests(unittest.TestCase):
     def make_bridge(self, mock_state: dict) -> cbm.CodexBridge:
         os.environ["CODEX_BRIDGE_CMD_JSON"] = json.dumps([sys.executable, "-u", str(self.mock_script)])
         os.environ["MOCK_STATE_JSON"] = json.dumps(mock_state)
-        self.bridge = cbm.CodexBridge(ledger_path=self.ledger_path)
+        self.bridge = cbm.CodexBridge(ledger_path=self.ledger_path, events_dir=self.tmp_dir / "events")
         return self.bridge
 
     def test_01_normal_utf8_and_warm_resume(self) -> None:
@@ -649,6 +649,7 @@ class CodexBridgeMockTests(unittest.TestCase):
         })
         b3 = cbm.CodexBridge(
             ledger_path=self.ledger_path,
+            events_dir=self.tmp_dir / "events_daemon",
             auto_compact_idle_minutes=40.0,
             auto_compact_max_idle_minutes=52.0,
             auto_compact_min_context_tokens=200_000,
@@ -680,6 +681,7 @@ class McpStdioAndSetupTests(unittest.TestCase):
 
             env = os.environ.copy()
             env["CODEX_BRIDGE_LEDGER"] = str(td_path / "ledger.jsonl")
+            env["CODEX_BRIDGE_EVENTS_DIR"] = str(td_path / "events")
             env["CODEX_BRIDGE_CMD_JSON"] = json.dumps([sys.executable, "-u", str(fake_script)])
             env["MOCK_STATE_JSON"] = json.dumps({"scenario": "normal", "weekly_pct": 7.5, "credits": 1000.0})
             env["PYTHONUTF8"] = "1"
@@ -716,7 +718,7 @@ class McpStdioAndSetupTests(unittest.TestCase):
                 tool_names = [t["name"] for t in r_tools["result"]["tools"]]
                 self.assertEqual(
                     tool_names,
-                    ["codex_status", "codex_start", "codex_wait", "codex_steer", "codex_respond", "codex_fork_review", "codex_interrupt", "codex_close"],
+                    ["codex_status", "codex_start", "codex_wait", "codex_poll", "codex_steer", "codex_respond", "codex_fork_review", "codex_interrupt", "codex_close"],
                 )
 
                 r_stat = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "codex_status", "arguments": {}}})
@@ -735,7 +737,8 @@ class McpStdioAndSetupTests(unittest.TestCase):
                 self.assertTrue(payload["defaults"]["review_auto_xhigh"])
                 self.assertTrue(payload["defaults"]["review_xhigh_uncapped"])
                 self.assertTrue(payload["defaults"]["multi_agent_disabled"])
-                self.assertEqual(payload["defaults"]["adaptive_wait_schedule"], [120.0, 180.0, 240.0, 300.0])
+                self.assertEqual(payload["defaults"]["max_wait_seconds"], 150.0)
+                self.assertEqual(payload["defaults"]["adaptive_wait_schedule"], [120.0, 150.0])
                 ac = payload["defaults"]["auto_compact"]
                 self.assertTrue(ac["enabled"])
                 self.assertEqual(ac["idle_minutes"], 40.0)
@@ -819,6 +822,7 @@ class McpStdioAndSetupTests(unittest.TestCase):
             self.assertTrue((installed / "mcp_config.json").is_file())
             self.assertTrue((installed / "codex_bridge.config.json").is_file())
             self.assertTrue((installed / "server" / "codex_bridge_mcp.py").is_file())
+            self.assertTrue((installed / "scripts" / "watch_codex_turn.py").is_file())
             self.assertTrue((installed / "skills" / "codex-collab" / "SKILL.md").is_file())
             self.assertTrue((installed / "rules" / "AGENTS.md").is_file())
             inst_mcp = json.loads((installed / "mcp_config.json").read_text(encoding="utf-8"))
@@ -867,7 +871,7 @@ class McpStdioAndSetupTests(unittest.TestCase):
             self.assertNotIn("thr-ancient", res)
 
     def test_17_adaptive_wait_window_schedule_and_reset(self) -> None:
-        """Verifies adaptive wait schedule escalates 120->180->240->300s and resets on steer."""
+        """Verifies adaptive wait schedule escalates 120->150s (strictly under 180s MCP timeout)."""
         turn = cbm.ActiveTurnState(
             thread_id="t1", turn_id="u1", role="code", model="codex-default", effort="medium",
             sandbox="workspace-write", service_tier="default", max_tool_calls=200, max_model_steps=100,
@@ -879,8 +883,8 @@ class McpStdioAndSetupTests(unittest.TestCase):
         for _ in range(5):
             seen.append(turn.next_adaptive_wait_seconds())
             turn.wait_poll_count += 1
-        self.assertEqual(seen, [120.0, 180.0, 240.0, 300.0, 300.0])
-        self.assertEqual(turn.snapshot()["next_adaptive_wait_seconds"], 300.0)
+        self.assertEqual(seen, [120.0, 150.0, 150.0, 150.0, 150.0])
+        self.assertEqual(turn.snapshot()["next_adaptive_wait_seconds"], 150.0)
 
     def test_18_optional_fleet_monitor_proxy_bypass_and_builtin_server(self) -> None:
         """Verifies opt-in fleet_monitor, HTTP_PROXY loopback bypass, built-in npu-top server, and one-click setup."""
@@ -945,7 +949,7 @@ class McpStdioAndSetupTests(unittest.TestCase):
                 os.environ["CODEX_BRIDGE_CMD_JSON"] = json.dumps([sys.executable, "-u", str(fake_script)])
                 os.environ["MOCK_STATE_JSON"] = json.dumps({"scenario": "normal", "weekly_pct": 5, "credits": 1000.0})
                 try:
-                    bridge = cbm.CodexBridge(ledger_path=td_path / "ledger.jsonl")
+                    bridge = cbm.CodexBridge(ledger_path=td_path / "ledger.jsonl", events_dir=td_path / "events")
                     try:
                         self.assertIn("cached fleet monitor", bridge.developer_instructions)
                         st = bridge.tool_status()
@@ -1048,7 +1052,7 @@ class McpStdioAndSetupTests(unittest.TestCase):
                 }
             )
             try:
-                bridge = cbm.CodexBridge(ledger_path=td_path / "ledger.jsonl")
+                bridge = cbm.CodexBridge(ledger_path=td_path / "ledger.jsonl", events_dir=td_path / "events")
                 try:
                     st = bridge.tool_status()
                     self.assertEqual(st["defaults"]["resolved_role_models"]["code"], "gpt-5.4-codex")

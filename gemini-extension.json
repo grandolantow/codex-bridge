@@ -1,7 +1,7 @@
 {
   "name": "codex-bridge",
-  "version": "0.2.0",
-  "description": "Budget-guarded local MCP bridge connecting Gemini CLI to OpenAI Codex app-server (warm threads, quota/credit circuit breakers, mid-turn interrupt, warm auto-compact).",
+  "version": "0.3.0",
+  "description": "Budget-guarded local MCP bridge connecting Gemini CLI to OpenAI Codex app-server (P1 Event Bridge 0-poll async watcher, concurrent stdio dispatch, warm threads, quota/credit circuit breakers, mid-turn interrupt, warm auto-compact).",
   "contextFileName": "rules/AGENTS.md",
   "mcpServers": {
     "codex-bridge": {

@@ -21,9 +21,12 @@ Design goals:
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import datetime
+import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -32,6 +35,7 @@ import threading
 import time
 import traceback
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -48,7 +52,7 @@ else:
 # ---------------------------------------------------------------------------
 
 SERVER_NAME = "codex-bridge"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
 DEFAULT_MAX_WEEKLY_QUOTA_PCT = 80.0
@@ -67,10 +71,11 @@ DEFAULT_MAX_BLENDED_TOKENS_PER_TURN = 500_000
 DEFAULT_MAX_XHIGH_24H = 3
 DEFAULT_WAIT_SECONDS = 90.0
 DEFAULT_WAIT_TOOL_SECONDS = 120.0
-ADAPTIVE_WAIT_SCHEDULE: Tuple[float, ...] = (120.0, 180.0, 240.0, 300.0)
+ADAPTIVE_WAIT_SCHEDULE: Tuple[float, ...] = (120.0, 150.0)
 MIN_WAIT_TOOL_SECONDS = 60.0
-MAX_WAIT_SECONDS = 300.0
+MAX_WAIT_SECONDS = 150.0  # Strictly below Antigravity's 180s hard MCP tool-call timeout
 INTERRUPT_GRACE_SECONDS = 10.0
+DEFAULT_EVENTS_PRUNE_HOURS = 24.0
 DEFAULT_WARM_KV_MINUTES = 50.0
 DEFAULT_LARGE_CTX_TOKENS = 250_000
 DEFAULT_MODEL_CACHE_TTL_SECONDS = 600.0
@@ -230,6 +235,7 @@ ELEVATED_TIERS = frozenset({"priority", "ultrafast"})
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LEDGER_PATH = PLUGIN_ROOT / ".codex_bridge_ledger.jsonl"
+DEFAULT_EVENTS_DIR = PLUGIN_ROOT / ".codex_bridge_events"
 
 
 def resolve_default_ledger_path() -> Path:
@@ -240,6 +246,16 @@ def resolve_default_ledger_path() -> Path:
     if plugin_data:
         return Path(plugin_data).expanduser() / "codex_bridge_ledger.jsonl"
     return DEFAULT_LEDGER_PATH
+
+
+def resolve_default_events_dir() -> Path:
+    env_events = os.environ.get("CODEX_BRIDGE_EVENTS_DIR")
+    if env_events:
+        return Path(env_events).expanduser()
+    plugin_data = os.environ.get("PLUGIN_DATA")
+    if plugin_data:
+        return Path(plugin_data).expanduser() / "codex_bridge_events"
+    return DEFAULT_EVENTS_DIR
 
 
 def resolve_config_path(explicit_path: Optional[Path] = None) -> Optional[Path]:
@@ -965,6 +981,8 @@ class ActiveTurnState:
         baseline_24h_pct: Optional[float],
         max_credits_in_window: Optional[float],
         expected_resets_at: Optional[int],
+        watch_key: Optional[str] = None,
+        events_dir: Optional[Path] = None,
     ) -> None:
         self.thread_id = thread_id
         self.turn_id = turn_id
@@ -982,7 +1000,22 @@ class ActiveTurnState:
         self.override_24h_quota = override_24h_quota
         self.allow_credit_spend = allow_credit_spend
 
-        self.started_at = time.time()
+        self.watch_key: str = watch_key or uuid.uuid4().hex
+        self.events_dir: Optional[Path] = events_dir
+        self.generated_seq = 0
+        self.published_seq = 0
+        self.last_publish_error: Optional[str] = None
+        self.last_publish_attempt_at: Optional[str] = None
+        self.last_published_monotonic: Optional[float] = None
+        self.full_output_path: Optional[str] = None
+        self.full_output_sha256: Optional[str] = None
+        self.full_output_bytes: Optional[int] = None
+        self.last_event_kind: Optional[str] = None
+
+        self.started_utc = utc_iso()
+        self.started_monotonic = time.monotonic()
+        self.completed_monotonic: Optional[float] = None
+        self.completed_utc: Optional[str] = None
         self.turn_start_blended = turn_start_blended
         self.turn_baseline_known = turn_start_blended >= 0
         self.current_total_blended = max(0, turn_start_blended)
@@ -1000,35 +1033,196 @@ class ActiveTurnState:
         self.expected_resets_at = expected_resets_at
         self.latest_quota: Optional[Dict[str, Any]] = None
 
-        self.status: str = "in_progress"  # in_progress | completed | interrupted | failed | paused_by_guard | interrupt_timeout
+        self.status: str = "in_progress"
         self.guard_reason: Optional[str] = None
+        self.interrupt_source: Optional[str] = None  # guard | manual | close
+        self.interrupt_reason: Optional[str] = None
+        self.interrupt_timer: Optional[threading.Timer] = None
         self.error_info: Optional[Any] = None
         self.wrapup_steer_sent: bool = False
         self.interrupt_sent: bool = False
         self.interrupt_sent_at: Optional[float] = None
-        self.pending_request: Optional[Dict[str, Any]] = None
+        self._pending_requests: collections.OrderedDict[Any, Dict[str, Any]] = collections.OrderedDict()
         self.ledger_recorded: bool = False
         self.wait_poll_count: int = 0
+
+    @property
+    def pending_request(self) -> Optional[Dict[str, Any]]:
+        return next(
+            (r for r in self._pending_requests.values() if r["state"] in ("pending", "delivery_unknown")),
+            None,
+        )
+
+    @property
+    def event_seq(self) -> int:
+        return self.published_seq
+
+    def finish(self, status: str) -> None:
+        if self.completed_monotonic is None:
+            self.completed_monotonic = time.monotonic()
+            self.completed_utc = utc_iso()
+            self.status = status
+            self._pending_requests.clear()
+
+    def elapsed_seconds(self) -> float:
+        end = self.completed_monotonic
+        return round((end if end is not None else time.monotonic()) - self.started_monotonic, 2)
+
+    def _publication_snapshot(self) -> Dict[str, Any]:
+        latency = None
+        if (
+            self.completed_monotonic is not None
+            and self.last_published_monotonic is not None
+            and self.published_seq == self.generated_seq
+        ):
+            latency = round((self.last_published_monotonic - self.completed_monotonic) * 1000, 2)
+        elapsed = self.elapsed_seconds()
+        return {
+            "instance_id": self.events_dir.parent.name if self.events_dir else None,
+            "event_seq": self.published_seq,
+            "generated_seq": self.generated_seq,
+            "published_seq": self.published_seq,
+            "last_publish_error": self.last_publish_error,
+            "last_publish_attempt_at": self.last_publish_attempt_at,
+            "full_output_path": self.full_output_path,
+            "full_output_sha256": self.full_output_sha256,
+            "full_output_bytes": self.full_output_bytes,
+            "pending_requests_count": len(self._pending_requests),
+            "pending_request_ids": list(self._pending_requests),
+            "elapsed_seconds": elapsed,
+            "timing": {
+                "started_utc": self.started_utc,
+                "completed_utc": self.completed_utc,
+                "execution_seconds": elapsed,
+                "publish_latency_ms": latency,
+            },
+        }
+
+    def _message(self) -> str:
+        return self.final_agent_message if self.final_agent_message is not None else "".join(self.agent_chunks)
+
+    def terminal_result(self) -> Dict[str, Any]:
+        return {
+            "agent_message": self._message(),
+            "diff": self.latest_diff,
+            "status": self.effective_status(),
+            "thread_id": self.thread_id,
+            "turn_id": self.turn_id,
+            "watch_key": self.watch_key,
+            "elapsed_seconds": self.elapsed_seconds(),
+            "model_steps": self.model_steps,
+            "tool_calls": self.tool_calls,
+            "turn_blended_tokens": self.turn_blended_tokens,
+            "quota": self._quota_summary(),
+            "error": self.error_info,
+            "timestamp_utc": self.completed_utc,
+        }
 
     def next_adaptive_wait_seconds(self) -> float:
         idx = min(self.wait_poll_count, len(ADAPTIVE_WAIT_SCHEDULE) - 1)
         return float(ADAPTIVE_WAIT_SCHEDULE[idx])
 
-    def snapshot(self) -> Dict[str, Any]:
+    def effective_status(self) -> str:
         eff_status = self.status
         if self.pending_request is not None and eff_status == "in_progress":
-            eff_status = "needs_user_response"
-        elif self.guard_reason and eff_status in ("interrupted", "in_progress"):
-            eff_status = "paused_by_guard" if self.status == "interrupted" else "interrupting_by_guard"
+            return "needs_user_response"
+        if self.guard_reason and eff_status in ("interrupted", "in_progress"):
+            return "paused_by_guard" if self.status == "interrupted" else "interrupting_by_guard"
+        if self.interrupt_source in ("manual", "close") and eff_status == "in_progress":
+            return "interrupting"
+        return eff_status
+
+    def guard_classification(self) -> Tuple[Optional[str], Optional[str]]:
+        if not self.guard_reason:
+            return None, None
+        if self.guard_reason.startswith(("model_steps_limit", "tool_calls_limit")):
+            return (
+                "step_checkpoint",
+                (
+                    "Step/tool checkpoint reached (NOT a quota/budget limit). Inspect recent_actions and local/remote state: "
+                    "if Codex is making genuine forward progress (not stuck in a loop) and quota is healthy, "
+                    "Gemini may autonomously continue on the same warm thread_id without waiting for user input."
+                ),
+            )
+        return (
+            "hard_budget_stop",
+            "HARD BUDGET/QUOTA STOP. Report exact metrics to the user and wait for explicit approval before continuing.",
+        )
+
+    def minimal_snapshot(self) -> Dict[str, Any]:
+        eff_status = self.effective_status()
+        guard_kind, _ = self.guard_classification()
+        return {
+            "status": eff_status,
+            "thread_id": self.thread_id,
+            "turn_id": self.turn_id,
+            "watch_key": self.watch_key,
+            "events_dir": str(self.events_dir) if self.events_dir else None,
+            **self._publication_snapshot(),
+            "bridge_pid": os.getpid(),
+            "last_event_kind": self.last_event_kind,
+            "model_steps": self.model_steps,
+            "max_model_steps": self.max_model_steps,
+            "tool_calls": self.tool_calls,
+            "max_tool_calls": self.max_tool_calls,
+            "turn_blended_tokens": self.turn_blended_tokens,
+            "guard_kind": guard_kind,
+            "guard_reason": self.guard_reason,
+            "interrupt_source": self.interrupt_source,
+            "interrupt_reason": self.interrupt_reason,
+            "has_pending_request": self.pending_request is not None,
+            "recent_actions": list(self.recent_actions)[-3:],
+        }
+
+    def snapshot(self) -> Dict[str, Any]:
+        eff_status = self.effective_status()
 
         diff_preview = self.latest_diff
         if len(diff_preview) > 4000:
             diff_preview = diff_preview[:4000] + f"\n... [truncated, total {len(self.latest_diff)} chars]"
 
-        text = self.final_agent_message if self.final_agent_message is not None else "".join(self.agent_chunks)
-        if len(text) > 12000:
-            text = text[:12000] + f"\n... [truncated, total {len(text)} chars]"
+        text = self._message()
+        quota_summary = self._quota_summary()
+        guard_kind, auto_resume_hint = self.guard_classification()
 
+        return {
+            "status": eff_status,
+            "thread_id": self.thread_id,
+            "turn_id": self.turn_id,
+            "watch_key": self.watch_key,
+            "events_dir": str(self.events_dir) if self.events_dir else None,
+            **self._publication_snapshot(),
+            "bridge_pid": os.getpid(),
+            "role": self.role,
+            "model": self.model,
+            "effort": self.effort,
+            "sandbox": self.sandbox,
+            "service_tier": self.service_tier,
+            "tool_calls": self.tool_calls,
+            "max_tool_calls": self.max_tool_calls,
+            "model_steps": self.model_steps,
+            "max_model_steps": self.max_model_steps,
+            "turn_blended_tokens": self.turn_blended_tokens,
+            "max_turn_blended_tokens": self.max_turn_blended_tokens,
+            "wrapup_steer_sent": self.wrapup_steer_sent,
+            "guard_reason": self.guard_reason,
+            "guard_kind": guard_kind,
+            "interrupt_source": self.interrupt_source,
+            "interrupt_reason": self.interrupt_reason,
+            "auto_resume_hint": auto_resume_hint,
+            "wait_poll_count": self.wait_poll_count,
+            "next_adaptive_wait_seconds": self.next_adaptive_wait_seconds() if eff_status == "in_progress" else None,
+            "recent_actions": list(self.recent_actions),
+            "agent_message": text[:12000],
+            "agent_message_truncated": len(text) > 12000,
+            "agent_message_chars": len(text),
+            "diff_preview": diff_preview,
+            "pending_request": dict(self.pending_request) if self.pending_request else None,
+            "quota": quota_summary,
+            "error": self.error_info,
+        }
+
+    def _quota_summary(self) -> Optional[Dict[str, Any]]:
         quota_summary = None
         if self.latest_quota and self.latest_quota.get("valid"):
             w = self.latest_quota.get("weekly")
@@ -1042,57 +1236,62 @@ class ActiveTurnState:
                 "credits_balance": self.latest_quota.get("credits_balance"),
                 "resets_at_local": format_reset_local(w.get("resets_at")) if w else "unknown",
             }
-
-        guard_kind: Optional[str] = None
-        auto_resume_hint: Optional[str] = None
-        if self.guard_reason:
-            if self.guard_reason.startswith(("model_steps_limit", "tool_calls_limit")):
-                guard_kind = "step_checkpoint"
-                auto_resume_hint = (
-                    "Step/tool checkpoint reached (NOT a quota/budget limit). Inspect recent_actions and local/remote state: "
-                    "if Codex is making genuine forward progress (not stuck in a loop) and quota is healthy, "
-                    "Gemini may autonomously continue on the same warm thread_id without waiting for user input."
-                )
-            else:
-                guard_kind = "hard_budget_stop"
-                auto_resume_hint = (
-                    "HARD BUDGET/QUOTA STOP. Report exact metrics to the user and wait for explicit approval before continuing."
-                )
-
-        return {
-            "status": eff_status,
-            "thread_id": self.thread_id,
-            "turn_id": self.turn_id,
-            "role": self.role,
-            "model": self.model,
-            "effort": self.effort,
-            "sandbox": self.sandbox,
-            "service_tier": self.service_tier,
-            "elapsed_seconds": round(time.time() - self.started_at, 2),
-            "tool_calls": self.tool_calls,
-            "max_tool_calls": self.max_tool_calls,
-            "model_steps": self.model_steps,
-            "max_model_steps": self.max_model_steps,
-            "turn_blended_tokens": self.turn_blended_tokens,
-            "max_turn_blended_tokens": self.max_turn_blended_tokens,
-            "wrapup_steer_sent": self.wrapup_steer_sent,
-            "guard_reason": self.guard_reason,
-            "guard_kind": guard_kind,
-            "auto_resume_hint": auto_resume_hint,
-            "wait_poll_count": self.wait_poll_count,
-            "next_adaptive_wait_seconds": self.next_adaptive_wait_seconds() if eff_status == "in_progress" else None,
-            "recent_actions": list(self.recent_actions),
-            "agent_message": text,
-            "diff_preview": diff_preview,
-            "pending_request": self.pending_request,
-            "quota": quota_summary,
-            "error": self.error_info,
-        }
+        return quota_summary
 
 
 # ---------------------------------------------------------------------------
 # Core Codex App-Server Bridge Controller
 # ---------------------------------------------------------------------------
+
+BRIDGE_MARKER = "codex-bridge-events"
+
+
+def _pid_definitely_dead(pid: int) -> bool:
+    # Fail closed on access denied, invalid metadata or ambiguous process state.
+    if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        return False
+    if os.name == "nt" and ctypes is not None and wintypes is not None:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER
+        try:
+            # Windows can retain a terminated process object while another handle is open.
+            code = wintypes.DWORD()
+            return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value != 259
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        pass
+    return False
+
+
+def _json_bytes(payload: Dict[str, Any]) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _atomic_write(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+        os.replace(tmp, dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
 
 class CodexBridge:
     def __init__(
@@ -1100,6 +1299,9 @@ class CodexBridge:
         ledger_path: Optional[Path] = None,
         *,
         config_path: Optional[Path] = None,
+        events_dir: Optional[Path] = None,
+        event_publish_retry_delays: Tuple[float, ...] = (0.05, 0.2, 0.5, 1.0),
+        interrupt_grace_seconds: Optional[float] = None,
         auto_compact_enabled: Optional[bool] = None,
         auto_compact_idle_minutes: Optional[float] = None,
         auto_compact_max_idle_minutes: Optional[float] = None,
@@ -1132,6 +1334,32 @@ class CodexBridge:
         self._job = WinJobObject()
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
+
+        self.instance_id = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        events_base = Path(events_dir) if events_dir is not None else resolve_default_events_dir()
+        try:
+            events_base.mkdir(parents=True, exist_ok=True)
+            events_base = events_base.resolve()
+        except Exception:
+            pass
+        self.events_root = events_base / self.instance_id
+        self._interrupt_grace_override = interrupt_grace_seconds
+        self._started_utc = utc_iso()
+        self._health_lock = threading.Lock()
+        self._reader_thread: Optional[threading.Thread] = None
+        self.event_publish_retry_delays = tuple(event_publish_retry_delays)
+        self._event_writer_errors = 0
+        self._last_writer_error: Optional[str] = None
+        self._event_queue: queue.Queue = queue.Queue()
+        self._event_writer_closed = False
+        self._event_writer_thread = threading.Thread(
+            target=self._event_writer_loop,
+            daemon=True,
+            name="codex-event-writer",
+        )
+        self._event_writer_thread.start()
+        self._update_health()
+        self._prune_old_event_dirs(events_base)
 
         self._proc: Optional[subprocess.Popen[str]] = None
         self._initialized = False
@@ -1187,6 +1415,153 @@ class CodexBridge:
             cfg_obj["features"] = {"multi_agent": False, "multi_agent_v2": False}
         return cfg_obj
 
+    # ---- Atomic Turn Event Bridge (for zero-LLM-polling external watchers) ----
+
+    def _update_health(self) -> None:
+        # Serialize marker replacement separately from the turn/transport lock.
+        with self._health_lock:
+            reader = self._reader_thread
+            health = {
+                "schema": 1,
+                "bridge_marker": BRIDGE_MARKER,
+                "instance_id": self.instance_id,
+                "bridge_pid": os.getpid(),
+                "started_utc": self._started_utc,
+                "heartbeat_utc": utc_iso(),
+                "writer_alive": self._event_writer_thread.is_alive(),
+                "reader_alive": reader is not None and reader.is_alive(),
+                "writer_errors": self._event_writer_errors,
+                "last_writer_error": self._last_writer_error,
+            }
+            try:
+                _atomic_write(self.events_root / ".bridge_instance.json", _json_bytes(health))
+            except OSError as exc:
+                log_err(f"Bridge health write failed: {exc}")
+
+    def _prune_old_event_dirs(self, events_base: Path) -> None:
+        cutoff = time.time() - DEFAULT_EVENTS_PRUNE_HOURS * 3600.0
+        try:
+            for child in events_base.iterdir():
+                try:
+                    if (
+                        child == self.events_root
+                        or not child.is_dir()
+                        or child.is_symlink()
+                        or (hasattr(child, "is_junction") and child.is_junction())
+                        or child.stat().st_mtime >= cutoff
+                    ):
+                        continue
+                    marker = child / ".bridge_instance.json"
+                    if marker.is_symlink() or not marker.is_file():
+                        continue
+                    info = json.loads(marker.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(info, dict)
+                        and info.get("bridge_marker") == BRIDGE_MARKER
+                        and info.get("instance_id", child.name) == child.name
+                        and _pid_definitely_dead(info.get("bridge_pid"))
+                    ):
+                        shutil.rmtree(child)
+                except (OSError, ValueError, RecursionError):
+                    continue
+        except OSError:
+            pass
+
+    def _event_writer_loop(self) -> None:
+        while True:
+            item = self._event_queue.get()
+            try:
+                if item is None:
+                    return
+                turn, payload, result = item
+                for delay in (0.0, *self.event_publish_retry_delays):
+                    if delay:
+                        time.sleep(delay)
+                    with self._lock:
+                        turn.last_publish_attempt_at = utc_iso()
+                    try:
+                        self._write_event(turn, payload, result)
+                    except Exception as exc:
+                        with self._lock:
+                            self._event_writer_errors += 1
+                            self._last_writer_error = turn.last_publish_error = f"{type(exc).__name__}: {exc}"
+                            self._cond.notify_all()
+                        log_err(f"Event writer error: {exc}")
+                        if not isinstance(exc, OSError):
+                            break
+                    else:
+                        with self._lock:
+                            turn.published_seq = payload["seq"]
+                            turn.last_published_monotonic = time.monotonic()
+                            turn.last_publish_error = None
+                            self._cond.notify_all()
+                        break
+                self._update_health()
+            finally:
+                self._event_queue.task_done()
+
+    def _write_event(
+        self,
+        turn: ActiveTurnState,
+        payload: Dict[str, Any],
+        result: Optional[Dict[str, Any]],
+    ) -> None:
+        directory = turn.events_dir
+        assert directory is not None
+        if result is not None and "full_output_path" not in payload:
+            data = _json_bytes(result)
+            path = directory / "result.json"
+            _atomic_write(path, data)
+            digest = hashlib.sha256(data).hexdigest()
+            with self._lock:
+                turn.full_output_path = str(path)
+                turn.full_output_sha256 = digest
+                turn.full_output_bytes = len(data)
+            payload.update(full_output_path=str(path), full_output_sha256=digest, full_output_bytes=len(data))
+        _atomic_write(directory / f"{payload['seq']:06d}.json", _json_bytes(payload))
+
+    def _publish_event_locked(self, turn: ActiveTurnState, kind: str) -> None:
+        if self._event_writer_closed or turn.events_dir is None:
+            return
+        turn.generated_seq += 1
+        turn.last_event_kind = kind
+        eff_status = turn.effective_status()
+        guard_kind, _ = turn.guard_classification()
+        payload = {
+            "schema": 1,
+            "instance_id": self.instance_id,
+            "bridge_pid": os.getpid(),
+            "watch_key": turn.watch_key,
+            "thread_id": turn.thread_id,
+            "turn_id": turn.turn_id,
+            "seq": turn.generated_seq,
+            "event": kind,
+            "status": eff_status,
+            "guard_kind": guard_kind,
+            "interrupt_source": turn.interrupt_source,
+            "timestamp_utc": utc_iso(),
+        }
+        result = turn.terminal_result() if turn.completed_monotonic is not None else None
+        self._event_queue.put_nowait((turn, payload, result))
+
+    @staticmethod
+    def _cancel_interrupt_timer_locked(turn: ActiveTurnState) -> None:
+        timer = turn.interrupt_timer
+        turn.interrupt_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def flush_events(self, timeout: float = 2.0) -> None:
+        """Wait briefly for queued atomic event files to finish writing (useful for tests/shutdown)."""
+        with self._event_queue.all_tasks_done:
+            self._event_queue.all_tasks_done.wait_for(
+                lambda: self._event_queue.unfinished_tasks == 0,
+                timeout=max(0.05, timeout),
+            )
+
     # ---- Subprocess & JSON-RPC Transport ----
 
     def ensure_started(self) -> None:
@@ -1228,6 +1603,7 @@ class CodexBridge:
 
             t_out = threading.Thread(target=self._stdout_loop, args=(proc,), daemon=True, name="codex-stdout")
             t_err = threading.Thread(target=self._stderr_loop, args=(proc,), daemon=True, name="codex-stderr")
+            self._reader_thread = t_out
             t_out.start()
             t_err.start()
 
@@ -1266,7 +1642,15 @@ class CodexBridge:
     def shutdown(self) -> None:
         self._watchdog_stop.set()
         with self._lock:
+            for t in self._active_turns.values():
+                self._cancel_interrupt_timer_locked(t)
             self._shutdown_locked()
+            if not self._event_writer_closed:
+                self._event_writer_closed = True
+                self._event_queue.put_nowait(None)
+        if self._event_writer_thread.is_alive():
+            self._event_writer_thread.join(timeout=2.0)
+        self._update_health()
         self._job.close()
 
     def _shutdown_locked(self) -> None:
@@ -1372,8 +1756,11 @@ class CodexBridge:
                     self._pending_rpcs.clear()
                     for t in self._active_turns.values():
                         if t.status == "in_progress":
-                            t.status = "failed"
+                            self._cancel_interrupt_timer_locked(t)
+                            t.finish("failed")
                             t.error_info = "codex app-server exited unexpectedly"
+                            self._record_turn_ledger_locked(t)
+                            self._publish_event_locked(t, "app_server_exited")
                     for meta in self._threads.values():
                         if meta.get("compacting"):
                             meta["compacting"] = False
@@ -1403,13 +1790,26 @@ class CodexBridge:
             if "id" in msg and method:
                 tid = params.get("threadId")
                 turn = self._active_turns.get(tid) if tid else None
-                if turn is not None:
-                    turn.pending_request = {
+                request_turn_id = params.get("turnId")
+                if (
+                    turn is not None
+                    and turn.status == "in_progress"
+                    and (request_turn_id is None or not turn.turn_id or str(request_turn_id) == turn.turn_id)
+                ):
+                    if msg["id"] in turn._pending_requests:
+                        return
+                    if not turn.turn_id and request_turn_id is not None:
+                        turn.turn_id = str(request_turn_id)
+                    turn._pending_requests[msg["id"]] = {
+                        "thread_id": tid,
+                        "turn_id": turn.turn_id,
+                        "state": "pending",
                         "rpc_id": msg["id"],
                         "method": method,
                         "params": params,
                         "received_at": utc_iso(),
                     }
+                    self._publish_event_locked(turn, "needs_user_response")
                     self._cond.notify_all()
                 else:
                     # Unknown thread request: safely decline so app-server does not deadlock
@@ -1453,7 +1853,7 @@ class CodexBridge:
                 return
 
             turn = self._active_turns.get(tid) if tid else None
-            if turn is None:
+            if turn is None or turn.status != "in_progress":
                 return
 
             # Ignore stale events from an older turn on the same thread; adopt turnId on early notifications
@@ -1510,18 +1910,27 @@ class CodexBridge:
 
             elif method == "turn/completed":
                 t_obj = params.get("turn") or {}
-                raw_status = t_obj.get("status") or "completed"
+                raw_status = t_obj.get("status")
+                self._cancel_interrupt_timer_locked(turn)
                 turn.error_info = t_obj.get("error")
-                turn.pending_request = None
-                if raw_status == "interrupted" and turn.guard_reason:
-                    turn.status = "interrupted"
-                elif raw_status in ("completed", "interrupted", "failed"):
-                    turn.status = raw_status
+                if raw_status in ("interrupted", "cancelled"):
+                    turn.finish("interrupted")
+                elif raw_status in ("failed", "error"):
+                    turn.finish("failed")
+                elif raw_status in ("completed", "complete", "succeeded", "success", "", None):
+                    turn.finish("failed" if turn.error_info is not None else "completed")
                 else:
-                    turn.status = "completed"
+                    turn.error_info = {
+                        "raw_status": raw_status,
+                        "reconciliation_required": True,
+                        "error": turn.error_info,
+                    }
+                    turn.finish("protocol_error")
                 if tid in self._threads:
                     self._threads[tid]["last_activity_at"] = time.time()
                 self._record_turn_ledger_locked(turn)
+                ev_kind = "paused_by_guard" if (turn.guard_reason and turn.status == "interrupted") else turn.status
+                self._publish_event_locked(turn, ev_kind)
                 self._cond.notify_all()
 
             elif method == "error":
@@ -1654,16 +2063,33 @@ class CodexBridge:
         except Exception as exc:
             log_err(f"Soft wrap-up turn/steer warning for {thread_id}/{turn_id}: {exc}")
 
-    def _trigger_interrupt_locked(self, turn: ActiveTurnState, reason: str) -> None:
+    def _trigger_interrupt_locked(self, turn: ActiveTurnState, reason: str, *, source: str = "guard") -> None:
         """Idempotent single-shot turn/interrupt to avoid hanging app-server interrupt queues."""
         if turn.interrupt_sent:
             return
         turn.interrupt_sent = True
-        turn.interrupt_sent_at = time.time()
-        turn.guard_reason = reason
-        log_err(f"Auto-interrupting thread={turn.thread_id} turn={turn.turn_id}: {reason}")
-        # Send turn/interrupt asynchronously without blocking the stdout reader thread
+        turn.interrupt_sent_at = time.monotonic()
+        turn.interrupt_source = source
+        turn.interrupt_reason = reason
+        if source == "guard":
+            turn.guard_reason = reason
+        log_err(f"Interrupting thread={turn.thread_id} turn={turn.turn_id} (source={source}): {reason}")
+        # Schedule background grace timer so interrupt_timeout progresses even when caller never invokes codex_wait
+        grace = (
+            float(self._interrupt_grace_override)
+            if self._interrupt_grace_override is not None
+            else float(INTERRUPT_GRACE_SECONDS)
+        )
         tid, turn_id = turn.thread_id, turn.turn_id
+        timer = threading.Timer(
+            max(0.05, grace),
+            self._on_interrupt_grace_timeout,
+            args=(turn, tid, turn_id),
+        )
+        timer.daemon = True
+        turn.interrupt_timer = timer
+        timer.start()
+        # Send turn/interrupt asynchronously without blocking the stdout reader thread
         threading.Thread(
             target=self._send_interrupt_async,
             args=(tid, turn_id),
@@ -1671,6 +2097,30 @@ class CodexBridge:
             name="codex-interrupt",
         ).start()
         self._cond.notify_all()
+
+    def _on_interrupt_grace_timeout(
+        self,
+        expected_turn: ActiveTurnState,
+        thread_id: str,
+        expected_turn_id: str,
+    ) -> None:
+        with self._lock:
+            cur = self._active_turns.get(thread_id)
+            if cur is not expected_turn:
+                return
+            if cur.status != "in_progress" or not cur.interrupt_sent:
+                return
+            if expected_turn_id and cur.turn_id and cur.turn_id != expected_turn_id:
+                return
+            cur.interrupt_timer = None
+            cur.finish("interrupt_timeout")
+            log_err(
+                f"Interrupt grace timeout for thread={thread_id} turn={cur.turn_id} "
+                f"(source={cur.interrupt_source}, reason={cur.interrupt_reason})"
+            )
+            self._record_turn_ledger_locked(cur)
+            self._publish_event_locked(cur, "interrupt_timeout")
+            self._cond.notify_all()
 
     def _send_interrupt_async(self, thread_id: str, turn_id: str) -> None:
         try:
@@ -2139,7 +2589,7 @@ class CodexBridge:
 
     def wait_for_turn(self, thread_id: str, wait_seconds: float = DEFAULT_WAIT_SECONDS) -> Dict[str, Any]:
         wait_seconds = max(0.5, min(float(wait_seconds), MAX_WAIT_SECONDS))
-        deadline = time.time() + wait_seconds
+        deadline = time.monotonic() + wait_seconds
         with self._lock:
             turn = self._active_turns.get(thread_id)
             if turn is None:
@@ -2148,18 +2598,32 @@ class CodexBridge:
             while turn.status == "in_progress" and turn.pending_request is None:
                 # Enforce grace timeout if an interrupt was already sent
                 if turn.interrupt_sent and turn.interrupt_sent_at is not None:
-                    grace_rem = (turn.interrupt_sent_at + INTERRUPT_GRACE_SECONDS) - time.time()
+                    grace = (
+                        float(self._interrupt_grace_override)
+                        if self._interrupt_grace_override is not None
+                        else float(INTERRUPT_GRACE_SECONDS)
+                    )
+                    grace_rem = (turn.interrupt_sent_at + grace) - time.monotonic()
                     if grace_rem <= 0:
-                        turn.status = "interrupt_timeout"
+                        self._cancel_interrupt_timer_locked(turn)
+                        turn.finish("interrupt_timeout")
                         self._record_turn_ledger_locked(turn)
+                        self._publish_event_locked(turn, "interrupt_timeout")
                         break
-                    rem = min(max(0.05, deadline - time.time()), grace_rem)
+                    rem = min(max(0.05, deadline - time.monotonic()), grace_rem)
                 else:
-                    rem = deadline - time.time()
+                    rem = deadline - time.monotonic()
                     if rem <= 0:
                         break
                 self._cond.wait(timeout=rem)
 
+            # Give the initial terminal response a chance to carry the artifact.
+            # Never wait for disk retries or extend the requested wait window.
+            if turn.completed_monotonic is not None and turn.generated_seq > turn.published_seq:
+                self._cond.wait_for(
+                    lambda: turn.published_seq == turn.generated_seq or turn.last_publish_error is not None,
+                    timeout=max(0.0, min(0.1, deadline - time.monotonic())),
+                )
             return turn.snapshot()
 
     # ---- High-Level MCP Tool Operations ----
@@ -2207,7 +2671,14 @@ class CodexBridge:
                         ),
                         "auto_compact_last_result": meta.get("auto_compact_last_result"),
                         "last_turn_status": t.status if t else None,
+                        "effective_status": t.effective_status() if t else None,
+                        "has_pending_request": bool(t and t.pending_request is not None),
                         "last_turn_id": t.turn_id if t else None,
+                        "watch_key": t.watch_key if t else None,
+                        "events_dir": str(t.events_dir) if (t and t.events_dir) else None,
+                        "event_seq": t.event_seq if t else 0,
+                        "tool_calls": t.tool_calls if t else 0,
+                        "model_steps": t.model_steps if t else 0,
                     }
                 )
             compact_hist = list(self._auto_compact_history)
@@ -2229,7 +2700,10 @@ class CodexBridge:
                 "review_xhigh_uncapped": self.review_auto_xhigh,
                 "multi_agent_disabled": self.disable_multi_agent,
                 "wait_seconds": DEFAULT_WAIT_SECONDS,
+                "max_wait_seconds": MAX_WAIT_SECONDS,
                 "adaptive_wait_schedule": list(ADAPTIVE_WAIT_SCHEDULE),
+                "events_root": str(self.events_root),
+                "bridge_pid": os.getpid(),
                 "warm_kv_minutes": DEFAULT_WARM_KV_MINUTES,
                 "large_ctx_tokens": DEFAULT_LARGE_CTX_TOKENS,
                 "auto_compact": {
@@ -2462,6 +2936,7 @@ class CodexBridge:
                 t_meta["last_activity_at"] = time.time()
                 t_meta["past_warm_skip_logged"] = False
             start_blended = int((t_meta or {}).get("total_blended_tokens", 0))
+            watch_key = uuid.uuid4().hex
             placeholder = ActiveTurnState(
                 thread_id=thread_id,
                 turn_id="",
@@ -2482,6 +2957,8 @@ class CodexBridge:
                 baseline_24h_pct=summary.get("baseline_24h_weekly_pct"),
                 max_credits_in_window=summary.get("max_credits_in_window"),
                 expected_resets_at=summary.get("resets_at"),
+                watch_key=watch_key,
+                events_dir=self.events_root / watch_key,
             )
             placeholder.latest_quota = quota
             self._active_turns[thread_id] = placeholder
@@ -2501,8 +2978,9 @@ class CodexBridge:
         resp = self._rpc_call("turn/start", turn_params, timeout=30.0)
         if "error" in resp and resp["error"]:
             with self._lock:
-                placeholder.status = "failed"
+                placeholder.finish("failed")
                 placeholder.error_info = resp["error"]
+                self._publish_event_locked(placeholder, "failed")
             return {"status": "error", "error": f"turn/start failed: {resp['error']}"}
 
         turn_id = (resp.get("result") or {}).get("turn", {}).get("id") or ""
@@ -2617,6 +3095,30 @@ class CodexBridge:
             wait_seconds=wait_seconds,
         )
 
+    def tool_poll(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Non-blocking, 0-token authoritative state read for a tracked Codex thread/turn."""
+        thread_id = str(args.get("thread_id") or "").strip()
+        if not thread_id:
+            return {"status": "error", "error": "thread_id is required."}
+        self._update_health()
+        expected_turn_id = str(args.get("turn_id") or "").strip()
+        detail = str(args.get("detail") or "minimal").strip().lower()
+        if detail not in ("minimal", "full"):
+            return {"status": "error", "error": "detail must be 'minimal' or 'full'."}
+        with self._lock:
+            turn = self._active_turns.get(thread_id)
+            if turn is None:
+                return {"status": "not_found", "thread_id": thread_id}
+            if expected_turn_id and turn.turn_id and turn.turn_id != expected_turn_id:
+                return {
+                    "status": "stale_turn",
+                    "thread_id": thread_id,
+                    "expected_turn_id": expected_turn_id,
+                    "actual_turn_id": turn.turn_id,
+                    "actual_status": turn.effective_status(),
+                }
+            return turn.snapshot() if detail == "full" else turn.minimal_snapshot()
+
     def tool_wait(self, args: Dict[str, Any]) -> Dict[str, Any]:
         thread_id = str(args.get("thread_id") or "").strip()
         if not thread_id:
@@ -2670,6 +3172,13 @@ class CodexBridge:
             if turn is None or turn.pending_request is None:
                 return {"status": "error", "error": f"No pending approval/input request on thread {thread_id}."}
             req = turn.pending_request
+            if "request_id" in args:
+                request_id = args["request_id"]
+                if type(request_id) not in (str, int):
+                    return {"status": "error", "error": "request_id must be a string or integer."}
+                req = turn._pending_requests.get(request_id)
+            if req is None or req["state"] not in ("pending", "delivery_unknown"):
+                return {"status": "error", "error": "No matching pending request."}
             rpc_id = req["rpc_id"]
             method = req["method"]
 
@@ -2682,9 +3191,22 @@ class CodexBridge:
                 decision = str(args.get("decision") or "decline")
                 reply_payload = {"decision": decision}
 
-            turn.pending_request = None
+            req["state"] = "sending"
+            try:
+                self._rpc_reply_server_request(rpc_id, reply_payload)
+            except Exception as exc:
+                req["state"] = "delivery_unknown"
+                self._cond.notify_all()
+                return {
+                    **turn.snapshot(),
+                    "status": "error",
+                    "error": f"RPC {rpc_id} delivery_unknown: {exc}. Reconcile before retrying.",
+                    "request_id": rpc_id,
+                    "delivery_state": "delivery_unknown",
+                }
+            req["state"] = "sent"
+            del turn._pending_requests[rpc_id]
 
-        self._rpc_reply_server_request(rpc_id, reply_payload)
         wait_seconds = float(args.get("wait_seconds") if args.get("wait_seconds") is not None else DEFAULT_WAIT_SECONDS)
         return self.wait_for_turn(thread_id, wait_seconds=wait_seconds)
 
@@ -2699,7 +3221,7 @@ class CodexBridge:
                 return {"status": "error", "error": f"No tracked turn for thread {thread_id}."}
             if turn.status != "in_progress":
                 return turn.snapshot()
-            self._trigger_interrupt_locked(turn, reason)
+            self._trigger_interrupt_locked(turn, reason, source="manual")
         return self.wait_for_turn(thread_id, wait_seconds=INTERRUPT_GRACE_SECONDS + 1.0)
 
     def tool_close(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -2710,7 +3232,7 @@ class CodexBridge:
         with self._lock:
             turn = self._active_turns.get(thread_id)
             if turn and turn.status == "in_progress":
-                self._trigger_interrupt_locked(turn, "closing_thread")
+                self._trigger_interrupt_locked(turn, "closing_thread", source="close")
         if turn and turn.status == "in_progress":
             self.wait_for_turn(thread_id, wait_seconds=INTERRUPT_GRACE_SECONDS)
 
@@ -2766,7 +3288,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "max_model_steps": {"type": "integer", "minimum": 1, "description": "Per-turn anti-loop LLM step checkpoint (default: code=200, review/brainstorm=120)."},
                 "max_turn_blended_tokens": {"type": "integer", "minimum": 1000, "description": "Per-turn anti-runaway blended-token ceiling (default 500000)."},
                 "max_weekly_delta_24h_pct": {"type": "number", "description": "24h rolling weekly quota delta cap (default 20.0)."},
-                "wait_seconds": {"type": "number", "description": "Initial seconds to wait before returning a progress snapshot (default 90, max 300; wakes instantly on completion)."},
+                "wait_seconds": {"type": "number", "description": "Initial seconds to wait before returning a progress snapshot (default 90, min 0.5, max 150; pass 3-10 for non-blocking async dispatch with external watcher; wakes instantly on completion)."},
                 "allow_xhigh": {"type": "boolean", "description": "Review/brainstorm roles may auto-escalate to xhigh when review_auto_xhigh=true (policy: after 2 unsuccessful high attempts); forbidden for code role or max/ultra unless user explicitly approves."},
                 "allow_elevated_tier": {"type": "boolean", "description": "Forbidden unless user explicitly approves priority/ultrafast."},
                 "override_24h_quota": {"type": "boolean", "description": "Forbidden unless user explicitly approves exceeding 24h delta cap."},
@@ -2777,13 +3299,26 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "codex_wait",
-        "description": "Continue waiting on an active Codex turn and return completion result or updated live progress/pause snapshot. Uses a dynamic adaptive window (120s -> 180s -> 240s -> 300s) when wait_seconds is omitted, waking instantaneously on completion/input/guard.",
+        "description": "Continue waiting on an active Codex turn and return completion result or updated live progress/pause snapshot. Uses a dynamic adaptive window (120s -> 150s, safely under Antigravity's 180s MCP timeout) when wait_seconds is omitted, waking instantaneously on completion/input/guard.",
         "inputSchema": {
             "type": "object",
             "required": ["thread_id"],
             "properties": {
                 "thread_id": {"type": "string"},
-                "wait_seconds": {"type": "number", "description": "Omit to use dynamic adaptive window (120->180->240->300s). Explicit values clamped to [60, 300]."},
+                "wait_seconds": {"type": "number", "description": "Omit to use dynamic adaptive window (120->150s). Explicit values clamped to [60, 150]."},
+            },
+        },
+    },
+    {
+        "name": "codex_poll",
+        "description": "Non-blocking 0-token authoritative state check for a tracked Codex thread/turn (never waits or runs network RPCs). Use after an external turn watcher wakes you, or to check status cleanly without blocking.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["thread_id"],
+            "properties": {
+                "thread_id": {"type": "string"},
+                "turn_id": {"type": "string", "description": "Optional expected turn_id to detect stale turns on reused threads."},
+                "detail": {"type": "string", "enum": ["minimal", "full"], "description": "minimal (default) for compact status/counters, full for complete snapshot including agent_message, diff_preview, and full_output_path."},
             },
         },
     },
@@ -2808,6 +3343,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["thread_id"],
             "properties": {
                 "thread_id": {"type": "string"},
+                "request_id": {"type": ["string", "integer"], "description": "Defaults to the oldest active request."},
                 "decision": {"type": "string", "enum": ["accept", "acceptForSession", "decline", "cancel"]},
                 "answers": {"type": "object", "description": "For requestUserInput: {question_id: {answers: [str]}}."},
                 "wait_seconds": {"type": "number"},
@@ -2881,6 +3417,8 @@ class MCPStdioServer:
             return self.bridge.tool_start(args)
         if name == "codex_wait":
             return self.bridge.tool_wait(args)
+        if name == "codex_poll":
+            return self.bridge.tool_poll(args)
         if name == "codex_steer":
             return self.bridge.tool_steer(args)
         if name == "codex_respond":
@@ -2952,6 +3490,11 @@ class MCPStdioServer:
                 "error": {"code": -32603, "message": str(exc)},
             }
 
+    def _handle_and_reply(self, msg: Dict[str, Any]) -> None:
+        resp = self.handle_request(msg)
+        if resp is not None:
+            self._write_json(resp)
+
     def serve_forever(self) -> None:
         # Ensure UTF-8 streams on Windows
         if hasattr(sys.stdin, "reconfigure"):
@@ -2959,6 +3502,7 @@ class MCPStdioServer:
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="mcp-tool")
         try:
             for line in sys.stdin:
                 s = line.strip()
@@ -2969,10 +3513,14 @@ class MCPStdioServer:
                 except Exception as exc:
                     log_err(f"Invalid JSON from MCP client: {exc}")
                     continue
-                resp = self.handle_request(msg)
-                if resp is not None:
-                    self._write_json(resp)
+                # Dispatch tools/call concurrently so a blocking codex_wait never causes head-of-line
+                # blocking for codex_poll, codex_status, codex_steer, codex_interrupt, or codex_start.
+                if msg.get("id") is not None and msg.get("method") == "tools/call":
+                    pool.submit(self._handle_and_reply, msg)
+                else:
+                    self._handle_and_reply(msg)
         finally:
+            pool.shutdown(wait=False, cancel_futures=True)
             self.bridge.shutdown()
 
 
