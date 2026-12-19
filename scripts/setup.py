@@ -28,6 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_COPY_ITEMS = [
     "plugin.json",
     "gemini-extension.json",
+    "hooks.json",
     "config.example.json",
     "fleet_hosts.example.json",
     "LICENSE",
@@ -48,7 +49,7 @@ RECOMMENDED_CONFIG: Dict[str, Any] = {
     },
     "limits": {
         "max_weekly_quota_pct": 80.0,
-        "max_weekly_delta_24h_pct": 20.0,
+        "max_weekly_delta_24h_pct": 30.0,
         "max_turn_blended_tokens": 500000,
         "max_tool_calls_by_role": {"code": 300, "review": 200, "brainstorm": 200},
         "max_model_steps_by_role": {"code": 200, "review": 120, "brainstorm": 120},
@@ -61,6 +62,10 @@ RECOMMENDED_CONFIG: Dict[str, Any] = {
         "max_idle_minutes": 52.0,
         "min_context_tokens": 200000,
         "poll_seconds": 60.0,
+    },
+    "auto_archive": {
+        "on_close": False,
+        "idle_minutes": 1440.0,
     },
     "fleet_monitor": {
         "enabled": False,
@@ -427,8 +432,29 @@ def _write_plugin_configs(
     }
     mcp_path = plugin_dir / "mcp_config.json"
     mcp_path.write_text(json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    hooks_cmd = f'"{python_cmd}" -B -X utf8 ./scripts/pre_tool_guard.py' if " " in python_cmd else f"{python_cmd} -B -X utf8 ./scripts/pre_tool_guard.py"
+    hooks_cfg = {
+        "codex-bridge-swarm-guard": {
+            "PreToolUse": [
+                {
+                    "matcher": "call_mcp_tool|mcp_codex.*|codex_.*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": hooks_cmd,
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    hooks_path = plugin_dir / "hooks.json"
+    hooks_path.write_text(json.dumps(hooks_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"  [OK] Wrote {cfg_path}")
     print(f"  [OK] Wrote {mcp_path}")
+    print(f"  [OK] Wrote {hooks_path}")
     _write_fleet_monitor_launcher(plugin_dir, python_cmd, cfg.get("fleet_monitor") or {}, hosts_file=hosts_file)
 
 

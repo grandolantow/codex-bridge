@@ -23,11 +23,13 @@
 - **热线程持久化（~95%–99% Prompt Cache 命中）**：复用常驻 `app-server` 线程而非每轮冷启；`codex_status` 自动提供 `reusable_threads` 的 50 分钟 KV 保鲜复用建议。
 - **物理级硬熔断（发射前 + 执行中实时拦截）**：
   - 锁定 `service_tier="default"`（防止误继承 `priority` / `ultrafast` 高倍率档位）。
-  - **周额度总红线**（默认 `80%`）+ **滚动 24 小时周额度增量上限**（默认 `+20%`）。
+  - **周额度总红线**（默认 `80%`）+ **滚动 24 小时周额度增量上限**（默认 `+30%`）。
   - **零静默扣付费点数**：一旦遇到 100% 额度耗尽、`ordinaryUsageAllowed=false`、`spendControlReached=true` 或同窗口内 `credits.balance` 下降超过 `0.01`，立即硬停。
   - **软收尾提醒 → 幂等 `turn/interrupt`**：临近步数/工具/Token 上限时先发一次柔和 `turn/steer` 催促收尾，超线后精准中断并完整保留热线程缓存。
 - **步数检查点 vs 额度硬红线分离**：区分防死循环的 `step_checkpoint`（Gemini 可检查进展、非死循环则自动续跑）与 `hard_budget_stop`（触及额度/积分/单轮 Token 红线，必须停下向用户确认）。
-- **过期前自动热压缩看门狗（0 LLM 调度开销）**：纯本地 Python 定时器，当单线程上下文 `>= 200K` 且闲置达到 `40–52 分钟` 时自动在 KV 仍热时触发 `thread/compact/start`，超过热窗则自动跳过避免冷压缩。
+- **过期前自动热压缩 + 次日（24h）自动归档看门狗（0 LLM 调度开销）**：纯本地 Python 定时器，当单线程上下文 `>= 200K` 且闲置 `40–52 分钟` 时自动热压缩；对桥接创建的线程满 24h 后自动调用 `thread/archive` 保持 Codex Desktop 侧边栏清爽（跨重启持久化、永不碰用户自建会话），需要续聊或分叉审查时自动透明 `thread/unarchive` 恢复。
+- **`/swarm` 单口 Coordinator 协同 + 一键预设口令**：内置 `hooks.json` + `scripts/pre_tool_guard.py` 物理拦截 Swarm Worker 直接调用 `codex_*`（需升级时在消息板 `@coordinator` 申请），把额度红线、逐波授权与共享资源锁收口到 Coordinator。支持一键口令 **`/swarm codex-bridge <任务>`**（或 **`/swarm @[plugin:codex-bridge] <任务>`**），首轮免追问同时拉起 Codex 长程主力与 `Gemini Helium (High)` 短程并行 Worker。
+- **普通 HTML / 文档分工**：内置规则将日常普通 HTML（看板/可视化报告）与长文档编写/润色默认交给 `Gemini Helium (High)`（附数据/口径锁定护栏防数值漂移），PPT 类 HTML 仍由主力 Agent 制作初稿、定稿前可选交 `Helium High` 润色。
 - **加固版 P1 事件桥（零轮询异步唤醒 + 完整不截断输出）**：
   - 通过原子事件文件（`<events_dir>/000001.json`）+ 内置 0-Token 后台监听脚本（`scripts/watch_codex_turn.py`），把 Codex 完成/需交互/触发护栏转化为原生异步唤醒，彻底消除反复轮询。
   - 完整不截断的 `agent_message` 与 `diff` 原子落盘至 `<events_dir>/result.json` 并附带 SHA-256 校验（`full_output_path`、`agent_message_truncated`）；内置终态白名单（未知状态 fail-closed 为 `protocol_error`）、支持 `request_id` 的事务化审批队列、后台 `interrupt_timeout` 定时器与死进程事件目录安全清理。

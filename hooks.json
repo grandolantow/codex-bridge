@@ -1,0 +1,16 @@
+{
+  "codex-bridge-swarm-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_codex.*|codex_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B -X utf8 ./scripts/pre_tool_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -188,7 +188,7 @@ MOCK_APP_SERVER_CODE = textwrap.dedent(
                 "params": {
                     "rateLimits": {
                         "limitId": "codex",
-                        "primary": {"usedPercent": 26, "windowDurationMins": 10080, "resetsAt": resets_at},
+                        "primary": {"usedPercent": 36, "windowDurationMins": 10080, "resetsAt": resets_at},
                         "secondary": None,
                         "credits": {"hasCredits": True, "unlimited": False, "balance": "1000.0"},
                         "spendControlReached": False,
@@ -420,12 +420,12 @@ class CodexBridgeMockTests(unittest.TestCase):
         self.assertIn("turn_blended_tokens_limit", r["guard_reason"])
         self.assertEqual(r["guard_kind"], "hard_budget_stop")
 
-    def test_04_mid_turn_24h_quota_delta_20pct_auto_interrupt(self) -> None:
+    def test_04_mid_turn_24h_quota_delta_30pct_auto_interrupt(self) -> None:
         resets_at = int(time.time()) + 400000
         b = self.make_bridge({"scenario": "mid_turn_quota_24h", "weekly_pct": 5, "resets_at": resets_at})
         r = b.tool_start({"role": "code", "prompt": "big", "cwd": str(self.tmp_dir), "wait_seconds": 10})
         self.assertEqual(r["status"], "paused_by_guard")
-        self.assertIn("quota_24h_delta_cap (+21.0% >= +20.0%)", r["guard_reason"])
+        self.assertIn("quota_24h_delta_cap (+31.0% >= +30.0%)", r["guard_reason"])
         self.assertEqual(r["guard_kind"], "hard_budget_stop")
 
     def test_05_mid_turn_credit_drain_auto_interrupt(self) -> None:
@@ -436,10 +436,10 @@ class CodexBridgeMockTests(unittest.TestCase):
         self.assertIn("credit_drain_detected", r["guard_reason"])
         self.assertEqual(r["guard_kind"], "hard_budget_stop")
 
-    def test_06_preflight_24h_20pct_block_and_user_override(self) -> None:
+    def test_06_preflight_24h_30pct_block_and_user_override(self) -> None:
         resets_at = int(time.time()) + 400000
-        b = self.make_bridge({"scenario": "normal", "weekly_pct": 30, "resets_at": resets_at, "credits": 1000.0})
-        # Seed ledger with baseline 10% 1 hour ago in same weekly window -> delta = +20%
+        b = self.make_bridge({"scenario": "normal", "weekly_pct": 40, "resets_at": resets_at, "credits": 1000.0})
+        # Seed ledger with baseline 10% 1 hour ago in same weekly window -> delta = +30%
         b.ledger.append({"timestamp_utc": cbm.utc_iso(), "kind": "snapshot", "weekly_used_percent": 10.0, "resets_at": resets_at, "credits_balance": 1000.0})
         r_blk = b.tool_start({"role": "code", "prompt": "x", "cwd": str(self.tmp_dir)})
         self.assertEqual(r_blk["status"], "blocked")
@@ -726,7 +726,9 @@ class McpStdioAndSetupTests(unittest.TestCase):
                 payload = json.loads(r_stat["result"]["content"][0]["text"])
                 self.assertEqual(payload["status"], "ok")
                 self.assertTrue(payload["live_quota"]["valid"])
-                self.assertEqual(payload["defaults"]["max_weekly_delta_24h_pct"], 20.0)
+                self.assertEqual(payload["defaults"]["max_weekly_delta_24h_pct"], 30.0)
+                self.assertEqual(payload["defaults"]["auto_archive"]["on_close"], False)
+                self.assertEqual(payload["defaults"]["auto_archive"]["idle_minutes"], 1440.0)
                 self.assertEqual(payload["defaults"]["max_tool_calls_by_role"]["code"], 300)
                 self.assertEqual(payload["defaults"]["max_tool_calls_by_role"]["review"], 200)
                 self.assertEqual(payload["defaults"]["max_model_steps_by_role"]["code"], 200)
@@ -1083,6 +1085,126 @@ class McpStdioAndSetupTests(unittest.TestCase):
                     os.environ.pop("MOCK_STATE_JSON", None)
                 else:
                     os.environ["MOCK_STATE_JSON"] = prev_state
+
+    def test_22_auto_archive_on_close_and_idle_watchdog(self) -> None:
+        """Default close keeps threads unarchived for 24h; watchdog archives >24h bridge threads across restarts."""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as td:
+            ledger_p = Path(td) / "ledger.jsonl"
+            state_db = Path(td) / "state_5.sqlite"
+            now = 1_700_000_000.0
+
+            ledger = cbm.UsageLedger(ledger_p)
+            for tid in ("thr-persisted-old", "thr-persisted-recent", "thr-persisted-user"):
+                ledger.append({"kind": "turn", "thread_id": tid, "timestamp_utc": "2026-12-14T00:00:00+00:00"})
+
+            con = sqlite3.connect(str(state_db))
+            con.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, updated_at REAL, archived INTEGER, thread_source TEXT)")
+            con.executemany(
+                "INSERT INTO threads VALUES (?, ?, ?, ?)",
+                [
+                    ("thr-persisted-old", now - 25 * 3600, 0, None),
+                    ("thr-persisted-recent", now - 6 * 3600, 0, None),
+                    ("thr-persisted-user", now - 48 * 3600, 0, "user"),
+                    ("thr-not-in-ledger", now - 48 * 3600, 0, None),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            bridge = cbm.CodexBridge(
+                ledger_path=ledger_p,
+                events_dir=Path(td) / "events",
+                auto_compact_enabled=False,
+                state_db_path=state_db,
+            )
+            try:
+                calls = []
+
+                class DummyProc:
+                    def poll(self):
+                        return None
+
+                bridge._proc = DummyProc()
+                bridge._initialized = True
+
+                def fake_rpc(method, params=None, timeout=30.0):
+                    calls.append((method, dict(params or {})))
+                    return {"id": 1, "result": {}}
+
+                bridge._rpc_call = fake_rpc
+
+                self.assertFalse(bridge.auto_archive_on_close)
+                self.assertEqual(bridge.auto_archive_idle_minutes, 1440.0)
+
+                bridge._threads["thr-bridge-close"] = {"created_by_bridge": True, "last_activity_at": now}
+                bridge._threads["thr-bridge-explicit"] = {"created_by_bridge": True, "last_activity_at": now}
+                bridge._threads["thr-bridge-25h"] = {"created_by_bridge": True, "last_activity_at": now - 25 * 3600}
+                bridge._threads["thr-bridge-12h"] = {"created_by_bridge": True, "last_activity_at": now - 12 * 3600}
+                bridge._threads["thr-user-48h"] = {"created_by_bridge": False, "last_activity_at": now - 48 * 3600}
+
+                res_def = bridge.tool_close({"thread_id": "thr-bridge-close"})
+                self.assertFalse(res_def["archived"])
+                res_exp = bridge.tool_close({"thread_id": "thr-bridge-explicit", "archive": True})
+                self.assertTrue(res_exp["archived"])
+
+                sweep = bridge.run_auto_archive_sweep(now=now, force_db_scan=True)
+                self.assertEqual(
+                    sorted(e["thread_id"] for e in sweep),
+                    ["thr-bridge-25h", "thr-persisted-old"],
+                )
+                self.assertTrue(all(e["archived"] for e in sweep))
+                self.assertIn("thr-bridge-12h", bridge._threads)
+                self.assertIn("thr-user-48h", bridge._threads)
+                self.assertNotIn("thr-bridge-25h", bridge._threads)
+
+                archived_ids = [p["threadId"] for m, p in calls if m == "thread/archive"]
+                self.assertEqual(
+                    archived_ids,
+                    ["thr-bridge-explicit", "thr-bridge-25h", "thr-persisted-old"],
+                )
+            finally:
+                bridge._proc = None
+                bridge.shutdown()
+
+    def test_23_auto_unarchive_on_resume(self) -> None:
+        """Resuming an archived thread transparently calls thread/unarchive and retries thread/resume."""
+        with tempfile.TemporaryDirectory() as td:
+            bridge = cbm.CodexBridge(
+                ledger_path=Path(td) / "ledger.jsonl",
+                events_dir=Path(td) / "events",
+                auto_compact_enabled=False,
+            )
+            try:
+                calls = []
+                archived_set = {"thr-arch"}
+
+                bridge.ensure_started = lambda: None
+                bridge.check_preflight_guards = lambda **kw: (None, {"weekly_used_percent": 5.0}, {})
+                bridge.resolve_model = lambda spec, fallback="": "gpt-5.4-codex"
+
+                def fake_rpc(method, params=None, timeout=30.0):
+                    calls.append((method, dict(params or {})))
+                    tid = (params or {}).get("threadId")
+                    if method == "thread/resume" and tid in archived_set:
+                        return {"id": 1, "error": {"code": -32600, "message": f"session {tid} is archived."}}
+                    if method == "thread/unarchive":
+                        archived_set.discard(tid)
+                        return {"id": 2, "result": {}}
+                    if method == "thread/resume":
+                        return {"id": 3, "result": {"thread": {"id": tid}}}
+                    return {"id": 4, "result": {}}
+
+                bridge._rpc_call = fake_rpc
+                bridge._launch_turn = lambda **kw: {"status": "started", "thread_id": kw["thread_id"]}
+
+                res = bridge.tool_start({"thread_id": "thr-arch", "prompt": "continue", "cwd": td})
+                self.assertEqual(res["status"], "started")
+                self.assertEqual([m for m, _ in calls], ["thread/resume", "thread/unarchive", "thread/resume"])
+                self.assertFalse(bridge._threads["thr-arch"]["created_by_bridge"])
+            finally:
+                bridge.shutdown()
 
 
 if __name__ == "__main__":

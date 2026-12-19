@@ -7,7 +7,7 @@ Design goals:
   (`item/started`, `thread/tokenUsage/updated`, `account/rateLimits/updated`):
     1. Service tier locked to "default" (never inherits `ultrafast`/`priority` unless explicitly approved).
     2. Weekly quota ceiling hard block (default >= 80%).
-    3. Rolling 24h weekly quota delta hard block (default >= +20%, requires user confirmation).
+    3. Rolling 24h weekly quota delta hard block (default >= +30%, requires user confirmation).
     4. Zero silent paid-credit spend (blocks on 100% weekly/burst, `ordinaryUsageAllowed=false`,
        `spendControlReached=true`, `rateLimitReachedType!=null`, or any credits balance drop > 0.01).
     5. Per-turn soft wrap-up steer + hard anti-runaway `turn/interrupt` checkpoint/stop line
@@ -29,6 +29,7 @@ import os
 import queue
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -52,11 +53,11 @@ else:
 # ---------------------------------------------------------------------------
 
 SERVER_NAME = "codex-bridge"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
 DEFAULT_MAX_WEEKLY_QUOTA_PCT = 80.0
-DEFAULT_MAX_WEEKLY_DELTA_24H_PCT = 20.0
+DEFAULT_MAX_WEEKLY_DELTA_24H_PCT = 30.0
 DEFAULT_MAX_TOOL_CALLS_BY_ROLE: Dict[str, int] = {
     "code": 300,
     "review": 200,
@@ -87,6 +88,9 @@ DEFAULT_AUTO_COMPACT_MAX_IDLE_MINUTES = 52.0  # Never auto-compact once KV cache
 DEFAULT_AUTO_COMPACT_MIN_CONTEXT_TOKENS = 200_000
 DEFAULT_AUTO_COMPACT_POLL_SECONDS = 60.0
 DEFAULT_AUTO_COMPACT_WAIT_SECONDS = 90.0
+DEFAULT_AUTO_ARCHIVE_ON_CLOSE = False
+DEFAULT_AUTO_ARCHIVE_IDLE_MINUTES = 1440.0  # Auto-archive bridge-created threads after 24h (next day)
+DEFAULT_AUTO_ARCHIVE_DB_SCAN_INTERVAL_SECONDS = 900.0  # Check state_5.sqlite at most every 15m
 
 SOFT_WRAPUP_STEER_MESSAGE = (
     "[codex-bridge safety notice] You are approaching the per-turn safety ceiling. "
@@ -303,6 +307,10 @@ def load_bridge_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
             "min_context_tokens": DEFAULT_AUTO_COMPACT_MIN_CONTEXT_TOKENS,
             "poll_seconds": DEFAULT_AUTO_COMPACT_POLL_SECONDS,
         },
+        "auto_archive": {
+            "on_close": DEFAULT_AUTO_ARCHIVE_ON_CLOSE,
+            "idle_minutes": DEFAULT_AUTO_ARCHIVE_IDLE_MINUTES,
+        },
     }
 
     resolved_cfg = resolve_config_path(config_path)
@@ -349,6 +357,12 @@ def load_bridge_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
                         cfg["auto_compact"]["min_context_tokens"] = int(ac["min_context_tokens"])
                     if "poll_seconds" in ac:
                         cfg["auto_compact"]["poll_seconds"] = float(ac["poll_seconds"])
+                if isinstance(raw.get("auto_archive"), dict):
+                    aa = raw["auto_archive"]
+                    if "on_close" in aa:
+                        cfg["auto_archive"]["on_close"] = bool(aa["on_close"])
+                    if "idle_minutes" in aa:
+                        cfg["auto_archive"]["idle_minutes"] = float(aa["idle_minutes"])
                 if "disable_multi_agent" in raw:
                     cfg["disable_multi_agent"] = bool(raw["disable_multi_agent"])
                 if isinstance(raw.get("developer_instructions"), str):
@@ -785,6 +799,26 @@ class UsageLedger:
             except Exception:
                 continue
         return out
+
+    def all_turn_thread_ids(self) -> set:
+        tids = set()
+        with self._lock:
+            if not self.path.is_file():
+                return tids
+            try:
+                lines = self.path.read_text(encoding="utf-8").splitlines()
+            except Exception:
+                return tids
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+                if obj.get("kind") == "turn" and obj.get("thread_id"):
+                    tids.add(str(obj["thread_id"]))
+            except Exception:
+                continue
+        return tids
 
     def summarize_24h(self, current_quota: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         entries = self.recent_entries(24.0)
@@ -1307,6 +1341,9 @@ class CodexBridge:
         auto_compact_max_idle_minutes: Optional[float] = None,
         auto_compact_min_context_tokens: Optional[int] = None,
         auto_compact_poll_seconds: Optional[float] = None,
+        auto_archive_on_close: Optional[bool] = None,
+        auto_archive_idle_minutes: Optional[float] = None,
+        state_db_path: Optional[Path] = None,
     ) -> None:
         self.config = load_bridge_config(config_path)
         self.role_presets: Dict[str, Dict[str, str]] = self.config["roles"]
@@ -1401,6 +1438,30 @@ class CodexBridge:
             if auto_compact_poll_seconds is not None
             else os.environ.get("CODEX_BRIDGE_AUTO_COMPACT_POLL_SEC", ac_cfg["poll_seconds"])
         )
+        aa_cfg = self.config["auto_archive"]
+        env_arch = os.environ.get("CODEX_BRIDGE_AUTO_ARCHIVE_ON_CLOSE")
+        if auto_archive_on_close is not None:
+            self.auto_archive_on_close = bool(auto_archive_on_close)
+        elif env_arch is not None:
+            self.auto_archive_on_close = _parse_bool_env(env_arch, bool(aa_cfg["on_close"]))
+        else:
+            self.auto_archive_on_close = bool(aa_cfg["on_close"])
+        self.auto_archive_idle_minutes = float(
+            auto_archive_idle_minutes
+            if auto_archive_idle_minutes is not None
+            else os.environ.get("CODEX_BRIDGE_AUTO_ARCHIVE_IDLE_MIN", aa_cfg["idle_minutes"])
+        )
+        # Only attach CODEX_HOME/state_5.sqlite by default in production (ledger_path is None)
+        # so isolated unit tests never touch real Codex Desktop state unless state_db_path is passed.
+        if state_db_path is not None:
+            self._state_db_path: Optional[Path] = Path(state_db_path)
+        elif ledger_path is None:
+            codex_home_env = os.environ.get("CODEX_HOME")
+            codex_home = Path(codex_home_env).expanduser() if codex_home_env else (Path.home() / ".codex")
+            self._state_db_path = codex_home / "state_5.sqlite"
+        else:
+            self._state_db_path = None
+        self._last_archive_db_scan_at: float = 0.0
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
         self._auto_compact_history: collections.deque[Dict[str, Any]] = collections.deque(maxlen=20)
@@ -1626,7 +1687,7 @@ class CodexBridge:
         log_err("codex app-server initialized cleanly.")
 
     def _ensure_watchdog_started_locked(self) -> None:
-        if not self.auto_compact_enabled or self.auto_compact_poll_seconds <= 0:
+        if (not self.auto_compact_enabled and self.auto_archive_idle_minutes <= 0) or self.auto_compact_poll_seconds <= 0:
             return
         if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
             return
@@ -2168,6 +2229,135 @@ class CodexBridge:
                 self.run_auto_compact_sweep()
             except Exception as exc:
                 log_err(f"Auto-compact watchdog sweep error: {exc}")
+            try:
+                self.run_auto_archive_sweep()
+            except Exception as exc:
+                log_err(f"Auto-archive watchdog sweep error: {exc}")
+
+    def _collect_persistent_archive_candidates(
+        self, cur_now: float, skip_tids: set
+    ) -> List[Tuple[str, float, bool]]:
+        """Finds >24h old bridge-created unarchived threads across restarts via ledger + state_5.sqlite (ro)."""
+        db_path = self._state_db_path
+        if db_path is None or not db_path.is_file():
+            return []
+        ledger_tids = {tid for tid in self.ledger.all_turn_thread_ids() if tid not in skip_tids}
+        if not ledger_tids:
+            return []
+
+        cutoff_ts = cur_now - self.auto_archive_idle_minutes * 60.0
+        out: List[Tuple[str, float, bool]] = []
+        con: Optional[sqlite3.Connection] = None
+        try:
+            uri = f"file:{db_path.as_posix()}?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+            cur = con.cursor()
+            tid_list = sorted(ledger_tids)
+            for i in range(0, len(tid_list), 500):
+                chunk = tid_list[i : i + 500]
+                q = (
+                    "SELECT id, updated_at FROM threads "
+                    f"WHERE id IN ({','.join('?' * len(chunk))}) "
+                    "AND archived = 0 AND thread_source IS NULL AND updated_at <= ?"
+                )
+                for tid, upd_at in cur.execute(q, chunk + [cutoff_ts]).fetchall():
+                    if tid in skip_tids:
+                        continue
+                    idle_min = max(0.0, (cur_now - float(upd_at or 0.0)) / 60.0)
+                    out.append((str(tid), idle_min, False))
+        except Exception as exc:
+            log_err(f"auto-archive persistent DB scan warning: {exc}")
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+        return out
+
+    def run_auto_archive_sweep(
+        self, now: Optional[float] = None, *, force_db_scan: bool = False
+    ) -> List[Dict[str, Any]]:
+        """Auto-archives bridge-created threads once idle past auto_archive_idle_minutes (default 24h).
+
+        Scans both in-memory loaded threads and persisted ledger threads (cross-checked read-only
+        against state_5.sqlite where thread_source IS NULL) so 24h next-day archiving survives
+        codex_close and MCP restarts. Never archives user-created Codex Desktop threads.
+        Archived threads remain on disk and auto-unarchive transparently on codex_start/codex_fork_review.
+        """
+        if self.auto_archive_idle_minutes <= 0:
+            return []
+        cur_now = float(now if now is not None else time.time())
+        candidates: List[Tuple[str, float, bool]] = []
+        skip_tids = set()
+
+        with self._lock:
+            if not self._initialized or self._proc is None or self._proc.poll() is not None:
+                return []
+            for tid, meta in list(self._threads.items()):
+                t = self._active_turns.get(tid)
+                is_active = (t is not None and t.status == "in_progress") or bool(meta.get("compacting"))
+                if is_active or not meta.get("created_by_bridge"):
+                    skip_tids.add(tid)
+                    continue
+                last_act = float(meta.get("last_activity_at") or 0.0)
+                if last_act <= 0.0:
+                    skip_tids.add(tid)
+                    continue
+                idle_min = (cur_now - last_act) / 60.0
+                if idle_min >= self.auto_archive_idle_minutes:
+                    candidates.append((tid, idle_min, True))
+                    skip_tids.add(tid)
+                else:
+                    skip_tids.add(tid)
+            for tid, t in list(self._active_turns.items()):
+                if t.status == "in_progress":
+                    skip_tids.add(tid)
+
+            do_db_scan = (
+                self._state_db_path is not None
+                and (
+                    force_db_scan
+                    or self._last_archive_db_scan_at <= 0.0
+                    or (cur_now - self._last_archive_db_scan_at) >= DEFAULT_AUTO_ARCHIVE_DB_SCAN_INTERVAL_SECONDS
+                )
+            )
+            if do_db_scan:
+                self._last_archive_db_scan_at = cur_now
+
+        if do_db_scan:
+            candidates.extend(self._collect_persistent_archive_candidates(cur_now, skip_tids))
+
+        archived_events: List[Dict[str, Any]] = []
+        for tid, idle_min, is_loaded in candidates:
+            archived_ok = False
+            err_msg: Optional[str] = None
+            if is_loaded:
+                try:
+                    self._rpc_call("thread/unsubscribe", {"threadId": tid}, timeout=10.0)
+                except Exception as exc:
+                    log_err(f"auto-archive unsubscribe warning ({tid}): {exc}")
+            try:
+                a_resp = self._rpc_call("thread/archive", {"threadId": tid}, timeout=15.0)
+                if "error" in a_resp and a_resp["error"]:
+                    err_msg = str(a_resp["error"])
+                    log_err(f"auto-archive error ({tid}): {err_msg}")
+                else:
+                    archived_ok = True
+            except Exception as exc:
+                err_msg = str(exc)
+                log_err(f"auto-archive exception ({tid}): {exc}")
+            if archived_ok:
+                with self._lock:
+                    self._threads.pop(tid, None)
+                    self._active_turns.pop(tid, None)
+            archived_events.append({
+                "thread_id": tid,
+                "idle_minutes": round(idle_min, 1),
+                "archived": archived_ok,
+                "error": err_msg,
+            })
+        return archived_events
 
     def run_auto_compact_sweep(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
         """Scans bridge-owned loaded threads and warms-compacts idle >=200K threads before KV expiry.
@@ -2713,6 +2903,10 @@ class CodexBridge:
                     "min_context_tokens": self.auto_compact_min_context_tokens,
                     "poll_seconds": self.auto_compact_poll_seconds,
                 },
+                "auto_archive": {
+                    "on_close": self.auto_archive_on_close,
+                    "idle_minutes": self.auto_archive_idle_minutes,
+                },
                 "fleet_monitor": {
                     "enabled": bool(self.fleet_monitor.get("enabled", False)),
                     "type": self.fleet_monitor.get("type"),
@@ -2840,6 +3034,7 @@ class CodexBridge:
                     "model": resolved_model,
                     "sandbox": sandbox,
                     "cwd": cwd,
+                    "created_by_bridge": True,
                     "total_blended_tokens": 0,
                     "last_context_tokens": 0,
                     "last_activity_at": time.time(),
@@ -2864,6 +3059,11 @@ class CodexBridge:
                 if self.developer_instructions:
                     resume_params["developerInstructions"] = self.developer_instructions
                 r_resp = self._rpc_call("thread/resume", resume_params, timeout=30.0)
+                if "error" in r_resp and r_resp["error"] and "archived" in str(r_resp["error"]).lower():
+                    log_err(f"Thread {thread_id} is archived; auto-unarchiving before resume.")
+                    u_resp = self._rpc_call("thread/unarchive", {"threadId": thread_id}, timeout=15.0)
+                    if "error" not in u_resp or not u_resp["error"]:
+                        r_resp = self._rpc_call("thread/resume", resume_params, timeout=30.0)
                 if "error" in r_resp and r_resp["error"]:
                     return {"status": "error", "error": f"thread/resume failed: {r_resp['error']}"}
                 resumed_obj = (r_resp.get("result") or {}).get("thread") or {}
@@ -2874,6 +3074,7 @@ class CodexBridge:
                         "model": resolved_model,
                         "sandbox": sandbox,
                         "cwd": cwd,
+                        "created_by_bridge": False,
                         "total_blended_tokens": -1,  # unknown until first tokenUsage event (computed via total - last)
                         "last_context_tokens": 0,
                         "last_activity_at": time.time(),
@@ -3043,6 +3244,11 @@ class CodexBridge:
         if self.developer_instructions:
             fork_params["developerInstructions"] = self.developer_instructions
         f_resp = self._rpc_call("thread/fork", fork_params, timeout=30.0)
+        if "error" in f_resp and f_resp["error"] and "archived" in str(f_resp["error"]).lower():
+            log_err(f"Parent thread {source_thread_id} is archived; auto-unarchiving before fork.")
+            u_resp = self._rpc_call("thread/unarchive", {"threadId": source_thread_id}, timeout=15.0)
+            if "error" not in u_resp or not u_resp["error"]:
+                f_resp = self._rpc_call("thread/fork", fork_params, timeout=30.0)
         if "error" in f_resp and f_resp["error"]:
             return {"status": "error", "error": f"thread/fork failed: {f_resp['error']}"}
         forked_obj = (f_resp.get("result") or {}).get("thread") or {}
@@ -3057,6 +3263,7 @@ class CodexBridge:
                 "model": resolved_model,
                 "sandbox": sandbox,
                 "cwd": cwd,
+                "created_by_bridge": True,
                 "total_blended_tokens": -1,  # forked thread may inherit parent total; baseline via total - last
                 "last_context_tokens": 0,
                 "last_activity_at": time.time(),
@@ -3230,22 +3437,41 @@ class CodexBridge:
             return {"status": "error", "error": "thread_id is required."}
         # If an active turn is still running, interrupt it first
         with self._lock:
+            meta = self._threads.get(thread_id) or {}
+            created_by_bridge = bool(meta.get("created_by_bridge", False))
             turn = self._active_turns.get(thread_id)
             if turn and turn.status == "in_progress":
                 self._trigger_interrupt_locked(turn, "closing_thread", source="close")
         if turn and turn.status == "in_progress":
             self.wait_for_turn(thread_id, wait_seconds=INTERRUPT_GRACE_SECONDS)
 
+        archive_arg = args.get("archive")
+        should_archive = (
+            bool(archive_arg)
+            if archive_arg is not None
+            else (self.auto_archive_on_close and created_by_bridge)
+        )
+        archived_ok = False
+
         if self._initialized:
             try:
                 self._rpc_call("thread/unsubscribe", {"threadId": thread_id}, timeout=10.0)
             except Exception as exc:
                 log_err(f"thread/unsubscribe warning: {exc}")
+            if should_archive:
+                try:
+                    a_resp = self._rpc_call("thread/archive", {"threadId": thread_id}, timeout=15.0)
+                    if "error" in a_resp and a_resp["error"]:
+                        log_err(f"thread/archive warning: {a_resp['error']}")
+                    else:
+                        archived_ok = True
+                except Exception as exc:
+                    log_err(f"thread/archive warning: {exc}")
 
         with self._lock:
             self._threads.pop(thread_id, None)
             self._active_turns.pop(thread_id, None)
-        return {"status": "closed", "thread_id": thread_id}
+        return {"status": "closed", "thread_id": thread_id, "archived": archived_ok}
 
 
 # ---------------------------------------------------------------------------
@@ -3257,7 +3483,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         "name": "codex_status",
         "description": (
             "0-token status check: queries live Codex server weekly/burst quota, paid credits balance, "
-            "rolling 24h weekly quota delta (default cap +20%), active role/guardrail defaults, "
+            "rolling 24h weekly quota delta (default cap +30%), active role/guardrail defaults, "
             "active warm threads, and `reusable_threads` (recently active threads from the ledger with "
             "<=50m warm KV reuse vs >60m expired recommendations — check this before spawning a new thread)."
         ),
@@ -3267,7 +3493,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         "name": "codex_start",
         "description": (
             "Start a new persistent Codex thread or continue an existing thread_id with hard pre-flight "
-            "and mid-turn circuit breakers (default tier, weekly<=80%, 24h delta<=+20%, zero credit drain, "
+            "and mid-turn circuit breakers (default tier, weekly<=80%, 24h delta<=+30%, zero credit drain, "
             "soft wrap-up steer + per-turn checkpoint pause at 300/200 tool calls, 200/120 model steps, "
             "or hard stop at 500K blended tokens). Returns final result or non-blocking progress/pause snapshot."
         ),
@@ -3287,7 +3513,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "max_tool_calls": {"type": "integer", "minimum": 1, "description": "Per-turn anti-loop tool-call checkpoint (default: code=300, review/brainstorm=200)."},
                 "max_model_steps": {"type": "integer", "minimum": 1, "description": "Per-turn anti-loop LLM step checkpoint (default: code=200, review/brainstorm=120)."},
                 "max_turn_blended_tokens": {"type": "integer", "minimum": 1000, "description": "Per-turn anti-runaway blended-token ceiling (default 500000)."},
-                "max_weekly_delta_24h_pct": {"type": "number", "description": "24h rolling weekly quota delta cap (default 20.0)."},
+                "max_weekly_delta_24h_pct": {"type": "number", "description": "24h rolling weekly quota delta cap (default 30.0)."},
                 "wait_seconds": {"type": "number", "description": "Initial seconds to wait before returning a progress snapshot (default 90, min 0.5, max 150; pass 3-10 for non-blocking async dispatch with external watcher; wakes instantly on completion)."},
                 "allow_xhigh": {"type": "boolean", "description": "Review/brainstorm roles may auto-escalate to xhigh when review_auto_xhigh=true (policy: after 2 unsuccessful high attempts); forbidden for code role or max/ultra unless user explicitly approves."},
                 "allow_elevated_tier": {"type": "boolean", "description": "Forbidden unless user explicitly approves priority/ultrafast."},
@@ -3387,12 +3613,20 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "codex_close",
-        "description": "Unsubscribe and release a warm Codex thread after a task finishes to free app-server memory.",
+        "description": (
+            "Unsubscribe and release a warm Codex thread after a task finishes to free app-server memory. "
+            "By default leaves threads unarchived until the 24h next-day auto-archive sweep; pass archive=true "
+            "to archive immediately (recoverable transparently via thread/unarchive on resume/fork)."
+        ),
         "inputSchema": {
             "type": "object",
             "required": ["thread_id"],
             "properties": {
                 "thread_id": {"type": "string"},
+                "archive": {
+                    "type": "boolean",
+                    "description": "Optional explicit override: archive immediately (true) or leave unarchived until 24h sweep (false).",
+                },
             },
         },
     },
